@@ -79,6 +79,38 @@ int r2d_shape_gemm_i8a8h(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     R2D_PICK(list);
 }
 
+/* moe_gemm_q's: the activation's codes and their scale, both parity tables of expert codes with
+ * their scale planes, the sort's two tables and the output, in the schema's order and at libref's
+ * description of them (ref_shapes.cpp) so one fixture covers the op in either library. The weight
+ * tables are described stacked -- a fixture cannot hold a pointer table -- and the parity counts are
+ * the class sizes, ceil((n_expert - q) / 2). */
+int r2d_shape_moe_gemm_q_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), N0 = gi(p, n_p, "N", 0), K0 = gi(p, n_p, "K", 0);
+    const int64_t N1 = gi(p, n_p, "N_odd", N0), K1 = gi(p, n_p, "K_odd", K0);
+    const int64_t ne = gi(p, n_p, "n_expert", 0), tk = gi(p, n_p, "top_k", 0);
+    const int64_t group = gi(p, n_p, "group", 128);
+    const int64_t ag = gi(p, n_p, "a_group", group > 0 ? group : 128);
+    if (M <= 0 || N0 <= 0 || K0 <= 0 || N1 <= 0 || K1 <= 0 || ne <= 0 || tk <= 0) return RAD_E_UNSUPPORTED;
+    if (group <= 0 || ag <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t N = N0 > N1 ? N0 : N1, K = K0 > K1 ? K0 : K1;
+    const int64_t T = M * tk, ng = (K + ag - 1) / ag;
+    const char* ord = gs(p, n_p, "a_order");
+    const int64_t AR = (ord && !std::strcmp(ord, "sorted")) ? T : M;
+    const int64_t ne0 = (ne + 1) / 2, ne1 = ne / 2;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_I8, AR, K),                                    /* a */
+        opd((uint32_t)RAD_F32, AR, ng),                                  /* a_scale */
+        opd((uint32_t)RAD_I8, ne0, N0, K0),                              /* w */
+        opd((uint32_t)RAD_BF16, ne0, N0, (K0 + group - 1) / group),      /* w_scale */
+        opd_idx(T, 0, T),                                                /* sorted_tok */
+        opd_idx(ne + 1, 0, T + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX),     /* expert_offset */
+        opd((uint32_t)RAD_I8, ne1, N1, K1),                              /* w_odd */
+        opd((uint32_t)RAD_BF16, ne1, N1, (K1 + group - 1) / group),      /* w_odd_scale */
+        opd((uint32_t)RAD_BF16, T, N),                                   /* y */
+        opd_none() };                                                    /* split */
+    R2D_PICK(list);
+}
+
 /* ================================================================== the rotated int8 producers
  *
  * `x`/`gate_up` at the activation dtype, the codes [M, n] int8, one f32 scale per `group` of

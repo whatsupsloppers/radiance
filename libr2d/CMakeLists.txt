@@ -37,6 +37,9 @@ set(R2D_HIP_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_gemm_i8a8h.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_gemm_bias_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_gemm.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_i8.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_iqr.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_w4nl.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_attn_paged.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_attn_dense.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_attn_dense_q.hip
@@ -57,6 +60,8 @@ set(R2D_DECL_SRCS
   r2d_shapes.cpp
   r2d_layout.cpp
   r2d_layout_i8.cpp
+  r2d_iqr_layout.cpp
+  r2d_w4nl_layout.cpp
 )
 
 rad_add_plugin(libr2d kernels
