@@ -571,6 +571,8 @@ static const RadConstraint cHcCastTgateAdd[] = {
 #undef R4D_DS41_SPECS
 
 static const RadConstraint cAttnUmt5[] = { C_IN("dtype", "bf16") };
+/* conv1d_bf16: bf16 only; its launcher takes every geometry libref does. */
+static const RadConstraint cConv1dBf16[] = { C_IN("dtype", "bf16") };
 
 /* ================================================================================ constraints
  *
@@ -5715,7 +5717,7 @@ ROW_DEV_NOTUNE("conv1d_bf16", "conv1d", "conv",
     "a 1-D convolution over sequences as an implicit GEMM over (tap, cin), the weight tap-major",
     "128 rows x 64 or 128 output channels a block, 64 K a stage; cin % 8 != 0 or cout < 16 takes a direct kernel",
     "bf16 rows, weight, bias and residual, fp32 accumulate, one rounding; act none, tanh or clamp",
-    R4D_PRIO_ONLY, cAttnUmt5, r4d_rad_conv1d, nullptr, r4d_rad_layout_conv1d_tap, r4d_rad_relayout_conv1d_tap, nullptr, r4d_rad_unrelayout_conv1d_tap),
+    R4D_PRIO_ONLY, cConv1dBf16, r4d_rad_conv1d, nullptr, r4d_rad_layout_conv1d_tap, r4d_rad_relayout_conv1d_tap, nullptr, r4d_rad_unrelayout_conv1d_tap),
 
 
 ROW_DEV_NOTUNE("conv_t1d_bf16", "conv_t1d", "conv",

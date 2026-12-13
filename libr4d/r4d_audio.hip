@@ -435,10 +435,12 @@ extern "C" int r4d_rad_conv1d(const RadArgs* a, RadStream s) {
         r4d_numel(w) < cout * cin * k || (b && r4d_numel(b) < cout))
         return R4D_NO(RAD_E_SHAPE);
     /* The padded form's output rows are PyTorch's (rx and ry are rows, xl and yl pitches); libref
-     * checks that the sequence covers x. */
+     * checks that the sequence covers x. An input shorter than the kernel's reach, which PyTorch
+     * refuses, gets libref's rows: the formula's quotient rounds toward zero, so a reach past the
+     * padded input by less than a stride is one row over zeros, and a longer one no row (refused
+     * above as ry <= 0). The kernels read the rows outside the sequence as zeros. */
     if (padded) {
-        if (n_seq != 1 || rx + 2 * pp < dil * (k - 1) + 1 ||
-            ry != (rx + 2 * pp - dil * (k - 1) - 1) / st + 1)
+        if (n_seq != 1 || ry != (rx + 2 * pp - dil * (k - 1) - 1) / st + 1)
             return R4D_NO(RAD_E_SHAPE);
     }
     const uint16_t* bp = b ? (const uint16_t*)b->data : nullptr;
