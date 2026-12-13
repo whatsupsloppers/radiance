@@ -1286,14 +1286,15 @@ extern "C" int RAD_SHAPES_FN(shape_attn_paged)(const RadParam* p, int n_p, int o
     const int64_t nblk = (ctx + bs - 1) / bs;
     const uint32_t Q  = dt_act(p, n_p, "q_dtype");
     const uint32_t KV = dt_act(p, n_p, "kv_dtype");
-    /* An int8 or rotated int4 / int6 cache is not described, as libref's hook does not describe
-     * one: a row's two f16 scales cannot be drawn at random, and a cache described at 2 * head_dim
-     * is not the row these kernels read (2 * head_dim + 4 at i8). */
-    if (KV == (uint32_t)RAD_I8 || KV == (uint32_t)RAD_I4R || KV == (uint32_t)RAD_I6R)
-        return RAD_E_UNSUPPORTED;
+    /* The int8 cache as libref's hook describes it: 2 * head_dim + 4 bytes a row, its two f16
+     * scales written by RAD_FILL_KV_SCALES. The rotated int4 / int6 caches are not described: their
+     * packed code planes are nothing a drawer writes. */
+    if (KV == (uint32_t)RAD_I4R || KV == (uint32_t)RAD_I6R) return RAD_E_UNSUPPORTED;
+    RadOpdDesc kvd = opd(KV, nblk, kvh, bs, kv_cache_row(KV, hd));
+    if (KV == (uint32_t)RAD_I8) kvd.fill = (uint32_t)RAD_FILL_KV_SCALES;
     const RadOpdDesc l[] = {
         opd(Q, q_len, nh, hd),
-        opd(KV, nblk, kvh, bs, 2 * hd),
+        kvd,
         /* A block-table entry indexes n_blocks; it is read-side, so it may repeat. */
         opd_idx(1, nblk, nblk),
         /* Fixed at ctx, not drawn: a shorter context would make causal attention read a missing

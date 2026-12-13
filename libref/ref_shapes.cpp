@@ -1505,17 +1505,22 @@ static int ref_attn_paged_shape_impl(const RadParam* p, int n_p, int operand, Ra
     const int64_t max_blocks = (ctx + bs - 1) / bs;
 
     /* `q_dtype` and `kv_dtype` are read separately: the engine issues int8 caches beside bf16
-     * queries. An int8 or rotated int4 / int6 cache is not described: a row's two f16 scales cannot be
-     * drawn at random (the hand cases build one). */
+     * queries. The int8 cache is its codes and then each row's two f16 scales, 2 * hd + 4 bytes,
+     * and RAD_FILL_KV_SCALES makes those scales real ones; drawn as codes they would be arbitrary
+     * bit patterns. The rotated int4 / int6 caches are not described yet: their codes are packed
+     * planes no drawer writes (the hand cases build one). */
     const uint32_t Q  = act_dt(p, n_p);
     const uint32_t kv = dt_parse(gs(p, n_p, "kv_dtype"));
     const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? Q : kv;
-    if (KV == (uint32_t)RAD_I8 || KV == (uint32_t)RAD_I4R || KV == (uint32_t)RAD_I6R)
-        return RAD_E_UNSUPPORTED;
+    if (KV == (uint32_t)RAD_I4R || KV == (uint32_t)RAD_I6R) return RAD_E_UNSUPPORTED;
 
     Opd o;
-    o.t(Q,  { S * M, nh, hd }).t(KV, { max_blocks, kvh, bs, 2 * hd })
-     .idx({ S, max_blocks }, max_blocks);
+    o.t(Q,  { S * M, nh, hd });
+    if (KV == (uint32_t)RAD_I8)
+        o.t_fill(KV, { max_blocks, kvh, bs, 2 * hd + 4 }, (uint32_t)RAD_FILL_KV_SCALES, 0);
+    else
+        o.t(KV, { max_blocks, kvh, bs, 2 * hd });
+    o.idx({ S, max_blocks }, max_blocks);
     /* A constant, not a draw (see the file header). */
     o.idx_c({ S }, ctx).skip(2);
     /* `cu_seqlens` absent: the rectangular reading, the only one at one sequence. Present, it

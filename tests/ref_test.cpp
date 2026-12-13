@@ -14881,6 +14881,9 @@ void fill_operand(const RadOpdDesc& d, int64_t rows, int64_t prev_lead, uint32_t
         }
     }
     for (int64_t i = 0; i < n; ++i) st_dt(t.dtype, t.data, i, v[(size_t)i]);
+    /* A cache's codes, then each row's two scales (RAD_FILL_KV_SCALES). */
+    if (d.fill == RAD_FILL_KV_SCALES && d.rank > 0 && rad_dtype_bits(t.dtype) == 8)
+        rad_fill_kv_scales((uint8_t*)t.data, n / d.shape[d.rank - 1], d.shape[d.rank - 1], seed);
 }
 
 /* Describes every operand of `op` with the parameters in `a`; RAD_E_UNSUPPORTED when the
