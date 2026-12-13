@@ -177,6 +177,17 @@ uint32_t dt_act(const RadParam* p, int n_p, const char* key) {
     return dt == (uint32_t)RAD_DT_INVALID ? (uint32_t)RAD_BF16 : dt;
 }
 
+/* Bytes of a token's row in one head of a paged cache at `kv` (abi/rad_builder.h,
+ * rad_kv_row_elems): 2 * head_dim elements, plus the two f16 scales at i8, and the rotated
+ * caches' code planes and scales (abi/rad_kv_i4r.h). 0 for a rotated cache at a head_dim it
+ * cannot take, which a hook declines. */
+static inline int64_t kv_cache_row(uint32_t kv, int64_t hd) {
+    if (kv == (uint32_t)RAD_I8) return 2 * hd + 4;
+    if (kv == (uint32_t)RAD_I4R || kv == (uint32_t)RAD_I6R)
+        return rad_kv_i4r_hd_ok(hd) ? rad_kvr_row_bytes(hd, kv == (uint32_t)RAD_I4R ? 4 : 6) : 0;
+    return 2 * hd;
+}
+
 /* ==================================================================== the sampler's params row
  *
  * `params` is an array of RadSampleParams viewed through a 32-bit dtype, one row per sampled
@@ -915,8 +926,8 @@ extern "C" int RAD_SHAPES_FN(shape_kv_store)(const RadParam* p, int n_p, int ope
     /* Two blocks of slack, so the slot mapping is not a dense prefix and the block index is
      * actually tested. */
     const int64_t nb = (M + bs - 1) / bs + 2;
-    const int64_t row = KV == (uint32_t)RAD_I6R ? rad_kvr_row_bytes(hd, 6) : 2 * hd;
-    if (KV == (uint32_t)RAD_I6R && !rad_kv_i4r_hd_ok(hd)) return RAD_E_UNSUPPORTED;
+    const int64_t row = kv_cache_row(KV, hd);
+    if (row <= 0) return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[] = {
         /* [tokens, kv_heads, head_dim], as ref spells it. The shim folds trailing extents into
          * one row pitch, so a flattened [M, kv_heads * head_dim] is the same bytes and pitch. */
@@ -1275,6 +1286,11 @@ extern "C" int RAD_SHAPES_FN(shape_attn_paged)(const RadParam* p, int n_p, int o
     const int64_t nblk = (ctx + bs - 1) / bs;
     const uint32_t Q  = dt_act(p, n_p, "q_dtype");
     const uint32_t KV = dt_act(p, n_p, "kv_dtype");
+    /* An int8 or rotated int4 / int6 cache is not described, as libref's hook does not describe
+     * one: a row's two f16 scales cannot be drawn at random, and a cache described at 2 * head_dim
+     * is not the row these kernels read (2 * head_dim + 4 at i8). */
+    if (KV == (uint32_t)RAD_I8 || KV == (uint32_t)RAD_I4R || KV == (uint32_t)RAD_I6R)
+        return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[] = {
         opd(Q, q_len, nh, hd),
         opd(KV, nblk, kvh, bs, 2 * hd),
@@ -1434,14 +1450,14 @@ extern "C" int RAD_SHAPES_FN(shape_qk_norm_rope_gate_kv_store)(const RadParam* p
     const int64_t kvh = pi(p, n_p, "n_head_kv");
     const int64_t bs  = pi(p, n_p, "block_size");
     const uint32_t KV = dt_act(p, n_p, "kv_dtype");
-    if (M <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
+    if (M <= 0 || bs <= 0 || kv_cache_row(KV, hd) <= 0) return RAD_E_UNSUPPORTED;
     const int64_t nb = (M + bs - 1) / bs + 2;
     const RadOpdDesc l[] = {
         opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
         opd_none(), opd_none(),
         opd((uint32_t)RAD_BF16, M, kvh, hd),
         opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),
-        opd(KV, nb, kvh, bs, KV == (uint32_t)RAD_I6R ? rad_kvr_row_bytes(hd, 6) : 2 * hd),
+        opd(KV, nb, kvh, bs, kv_cache_row(KV, hd)),
     };
     RAD_SHAPE_PICK(l);
 }
@@ -1478,12 +1494,12 @@ extern "C" int RAD_SHAPES_FN(shape_qkv_norm_rope_kv_store)(const RadParam* p, in
     const int64_t kvh = pi(p, n_p, "n_head_kv");
     const int64_t bs  = pi(p, n_p, "block_size");
     const uint32_t KV = dt_act(p, n_p, "kv_dtype");
-    if (M <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
+    if (M <= 0 || bs <= 0 || kv_cache_row(KV, hd) <= 0) return RAD_E_UNSUPPORTED;
     const int64_t nb = (M + bs - 1) / bs + 2;
     const RadOpdDesc l[] = {
         opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
         opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),
-        opd(KV, nb, kvh, bs, KV == (uint32_t)RAD_I6R ? rad_kvr_row_bytes(hd, 6) : 2 * hd),
+        opd(KV, nb, kvh, bs, kv_cache_row(KV, hd)),
     };
     RAD_SHAPE_PICK(l);
 }
