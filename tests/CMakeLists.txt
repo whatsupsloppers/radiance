@@ -795,6 +795,12 @@ if(RAD_HIP_FOUND)
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
     endif()
   endforeach()
+  # The card's TCQ is checked byte for byte against the host's, and the host's trellis search (up to
+  # 2^16 states a step, 23 cases) is most of the time: 324 s on a Threadripper 3960X. It scales
+  # with the host CPU rather than the card, so it gets its own limit.
+  if(TEST quant_tcq_gpu_test_card AND NOT (RAD_ASAN OR RAD_TSAN OR CMAKE_BUILD_TYPE STREQUAL "Debug"))
+    set_tests_properties(quant_tcq_gpu_test_card PROPERTIES TIMEOUT 900)
+  endif()
   add_test(NAME place_test_card COMMAND rad_suite_core --suite place_test -perf_)
   set_tests_properties(place_test_card PROPERTIES
     LABELS gpu
