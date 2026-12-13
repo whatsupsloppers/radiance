@@ -164,6 +164,30 @@ TEST(every_op_in_the_checked_in_fixtures_has_a_tolerance_row_of_its_own) {
     }
 }
 
+/* group_norm's `stats` holds the mean and rstd of each group and then the kernel's scratch, which
+ * libgeneric fills with partial sums and libref leaves alone. Only the defined part is judged:
+ * scratch that differs passes, and a wrong mean or rstd still fails. */
+TEST(an_operand_with_scratch_is_judged_on_its_defined_part) {
+    const int64_t n = 512, defined = 64;   /* at most KF_SAMPLES: every position is sampled */
+    const std::vector<float> ref = normals(n, 21);
+    std::vector<float> got = ref;
+    for (int64_t i = defined; i < n; ++i) got[(size_t)i] = -3.0f * got[(size_t)i] + 1.0f;
+    const KfOperand rec = recorded(ref, RAD_F32, 13, true);
+    CHECK(kb::judge_operand(rec, digest(got, 13), 13, 6e-3, false, nullptr).bad);
+    const kb::OpdVerdict v = kb::judge_operand(rec, digest(got, 13), 13, 6e-3, false, nullptr, defined);
+    CHECK(v.partial);
+    CHECK_EQ(v.judged, defined);
+    CHECK(!v.bad);
+    got[5] += 0.5f;
+    CHECK(kb::judge_operand(rec, digest(got, 13), 13, 6e-3, false, nullptr, defined).bad);
+
+    Geometry g;
+    g.set_i("groups", 32);
+    CHECK_EQ(kb::defined_extent("group_norm", g, "stats"), (int64_t)64);
+    CHECK_EQ(kb::defined_extent("group_norm", g, "y"), (int64_t)-1);
+    CHECK_EQ(kb::defined_extent("rmsnorm", g, "stats"), (int64_t)-1);
+}
+
 /* ================================================================== ids */
 
 /* router_topk at M = 1 has 8 expert ids with rms ~150: one id off by one is rel_l2 2.4e-3, inside

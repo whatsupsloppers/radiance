@@ -1815,8 +1815,12 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
         /* The digest above is computed with the sketch only where the recording has one. */
         kb::Digest cmp = mine;
         if (d.sketch.empty()) cmp.sketch.clear();
-        const kb::OpdVerdict v = kb::judge_operand(d, cmp, pos_seed, tk, exact, tie);
+        const kb::OpdVerdict v =
+            kb::judge_operand(d, cmp, pos_seed, tk, exact, tie, kb::defined_extent(c.op, g, nm));
         per_opd += fmt("%s%s=%.3e", per_opd.empty() ? "" : " ", nm, v.rel);
+        if (v.partial)
+            per_opd += fmt("(first %lld defined, %lld sample(s) there)",
+                           (long long)kb::defined_extent(c.op, g, nm), (long long)v.judged);
         if (v.index && (v.index_mismatch || v.ties))
             per_opd += fmt("(%lld id(s) wrong, %lld tie(s))", (long long)v.index_mismatch,
                            (long long)v.ties);
