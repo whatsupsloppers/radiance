@@ -2379,13 +2379,15 @@ struct Paged {
     /* Index of the first byte that differs from `want`, -1 when none does, -2 when the copy back
      * fails. */
     int64_t first_bad() {
-        std::vector<uint8_t> got((size_t)n);
+        /* Compared in the pinned buffer itself: a copy of it would be another n bytes of first
+         * touches, which is most of what these cases cost on a host whose page faults are slow. */
         void* h = rad_dev_alloc(n, RAD_MEM_HOST_PINNED);
         if (!h) return -2;
-        const bool ok = rad_memcpy_async(h, d, n, s) >= 0 && rad_stream_sync(s) >= 0;
-        if (ok) std::memcpy(got.data(), h, (size_t)n);
-        rad_dev_free(h, RAD_MEM_HOST_PINNED);
-        if (!ok) return -2;
+        if (rad_memcpy_async(h, d, n, s) < 0 || rad_stream_sync(s) < 0) {
+            rad_dev_free(h, RAD_MEM_HOST_PINNED);
+            return -2;
+        }
+        const uint8_t* got = static_cast<const uint8_t*>(h);
         int64_t first = -1, count = 0;
         for (int64_t i = 0; i < n; ++i)
             if (got[(size_t)i] != want[(size_t)i]) {
@@ -2403,6 +2405,7 @@ struct Paged {
             }
             std::fprintf(stderr, "\n");
         }
+        rad_dev_free(h, RAD_MEM_HOST_PINNED);
         return first;
     }
 };
