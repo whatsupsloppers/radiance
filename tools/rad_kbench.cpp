@@ -2209,9 +2209,23 @@ int Replay::finish() {
      * shrink. Meaningless under an --op filter, which reaches fewer on purpose. */
     int lost = 0;
     if (!o_.coverage_dir.empty() && o_.op_filters.empty()) {
+        /* A device row this card has no code for (a library built for another architecture, on
+         * a host with cards of several) cannot be reached here: it is unknown, as a row a memory
+         * skip kept from running is, so it neither fails the ratchet nor leaves it on a write. */
+        std::map<std::string, std::set<std::string>> no_code;
+        for (const KernelRow& r : reg_->rows())
+            if (r.info && r.info->domain == RAD_DOMAIN_DEVICE && !reg_->row_runs_on_device(r))
+                no_code[r.plugin].insert(r.info->name);
         for (size_t fi = 0; fi < fx_.size(); ++fi) {
             for (const std::string& lib : libs_) {
-                const Coverage& cv = cov_[fi][lib];
+                Coverage cv = cov_[fi][lib];
+                const auto nc = no_code.find(lib);
+                if (nc != no_code.end()) {
+                    cv.unknown.insert(nc->second.begin(), nc->second.end());
+                    if (fi == 0)
+                        std::printf("coverage: %s has no device code for this card; its %zu device "
+                                    "row(s) are not judged here\n", lib.c_str(), nc->second.size());
+                }
                 const std::string path =
                     o_.coverage_dir + "/" + kb::rows_file_name(o_.fixtures[fi], lib);
                 bool exists = false;
