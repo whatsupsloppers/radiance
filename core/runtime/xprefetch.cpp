@@ -45,11 +45,25 @@ constexpr int64_t kXpMarkHold = 4096;
  * prediction always costs a little. On Qwen3.8-Flash-Next at --tp 1 break-even is near a quarter
  * of copies used (half were, and decode was 3.6% faster). Every kXpWindow predictions the share
  * used over the last window is judged; below kXpMinUse the prefetch rests for kXpRest passes. A
- * window with fewer than kXpMinJudged copies is not judged, which one sequence with few misses
- * never reaches. */
+ * window with fewer than kXpMinJudged copies is not judged on its share, which one sequence with
+ * few misses never reaches.
+ *
+ * The stream costs even when it copies nothing: each routed layer parks a barrier on it until the
+ * router runs, and the firmware time-slices a pipe between its queues, so a compute queue sharing
+ * the prefetch's pipe starts every dispatch later behind the parked barrier. Which pipe each
+ * queue gets varies from one start to the next. Qwen4-35B-A3B at --tp 1 keeps nearly every expert
+ * on the card and planned 14 copies in 3700 dispatches; its decode was 4-5% slower with the
+ * prefetch than without on a start with the queues on separate pipes, and 40% slower on a start
+ * that shared one (each small kernel of a routed layer took ~50 us in place of ~8). So a window
+ * that used fewer than kXpMinUsed copies rests too, whatever its share: at roughly 100 us of link
+ * time a used copy saves, that many pays for a window of passes on separate pipes. A window that
+ * passes the share test has used at least kXpMinUse * kXpMinJudged (154), so this rests only
+ * windows the share test never judged. */
 constexpr int64_t  kXpWindow    = 2048;
 constexpr double   kXpMinUse    = 0.30;
 constexpr uint32_t kXpMinJudged = 512;
+constexpr uint32_t kXpMinUsed   = 128;
+static_assert(kXpMinUsed <= (uint32_t)(kXpMinUse * kXpMinJudged), "would rest a window the share test passes");
 constexpr int64_t  kXpRest      = 8192;
 /* The serving thread's waits read the clock once every this many pauses (plus one, a mask): a
  * clock read is a system call on a host whose clocksource is not the TSC (HPET, ~1-2 us), which
@@ -335,13 +349,21 @@ void Ctx::xp_judge(XpState& x) {
         const uint32_t dc = copied - x.snap_copied, dr = routed - x.snap_routed;
         x.snap_copied = copied;
         x.snap_routed = routed;
-        if (x.judge && dc >= kXpMinJudged && (double)dr < kXpMinUse * (double)dc) {
+        const bool low_share = dc >= kXpMinJudged && (double)dr < kXpMinUse * (double)dc;
+        const bool few_used = dr < kXpMinUsed;
+        if (x.judge && (low_share || few_used)) {
             x.rest_until = x.passes + kXpRest;
             x.judge = false;
-            if (x.rests++ == 0)
-                RAD_INFO("rank %d: expert prefetch resting: the steps used %.0f%% of its last %u copies, under the "
-                         "%.0f%% that pays for them; it measures again every %lld passes", rank_,
-                         100.0 * dr / dc, dc, 100.0 * kXpMinUse, (long long)kXpRest);
+            if (x.rests++ == 0) {
+                if (low_share)
+                    RAD_INFO("rank %d: expert prefetch resting: the steps used %.0f%% of its last %u copies, under "
+                             "the %.0f%% that pays for them; it measures again every %lld passes", rank_,
+                             100.0 * dr / dc, dc, 100.0 * kXpMinUse, (long long)kXpRest);
+                else
+                    RAD_INFO("rank %d: expert prefetch resting: the steps used %u of its copies in the last %lld "
+                             "predictions, under the %u that pay for its stream; it measures again every %lld "
+                             "passes", rank_, dr, (long long)kXpWindow, kXpMinUsed, (long long)kXpRest);
+            }
         } else {
             x.judge = true;
         }
