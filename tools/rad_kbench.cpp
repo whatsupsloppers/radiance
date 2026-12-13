@@ -1084,7 +1084,9 @@ private:
                  const Drawn& d, Bytes* laid, RadTensor* desc);
     bool lay_out_table(const KfCase& c, size_t k, const RadOpSchema* schema, const Run& run,
                        Bytes* laid, RadTensor* desc);
-    int  record_case(const KfCase& base, KfCase* out, std::string* why);
+    int  record_case(const KfCase& base, KfCase* out, std::string* why,
+                     bool* refused = nullptr);
+    bool reference_refuses(const KfCase& c, std::string* why);
     int  rerecord();
     int  record_rows();
     int  finish();
@@ -1093,6 +1095,10 @@ private:
     LoadedPlugins plugins_;
     Registry* reg_ = nullptr;
     std::string ref_name_;
+    /* Whether the reference refuses the case being replayed (reference_refuses), asked at most
+     * once a case: 0 not yet asked, 1 it serves it, -1 it refuses it, for refusal_why_. */
+    int ref_refusal_ = 0;
+    std::string refusal_why_;
     std::vector<std::string> libs_;            /* under test, hierarchy order */
     std::vector<Kfixture> fx_;
     Stats st_;
@@ -1430,6 +1436,7 @@ void Replay::replay_case(size_t fi, const KfCase& recorded) {
             input_hash = kb::hash_combine(input_hash, d.fp);
         }
     }
+    ref_refusal_ = 0;
     for (const Run& r : runs) run_one(fi, c, schema, in, input_hash, r);
 }
 
@@ -1735,6 +1742,20 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
             ph_.launch_by_lib[lib] += sec;
             checked_s = sec;
         }
+        std::string ref_why;
+        if (s < 0 &&
+            (s == RAD_E_SHAPE || s == RAD_E_DTYPE || s == RAD_E_ALIGN || s == RAD_E_STRIDE) &&
+            reference_refuses(c, &ref_why)) {
+            /* The reference refuses the recorded operands too, so they are not what the op
+             * takes now (an int8 cache recorded without its scales' bytes, say): the fixture is
+             * stale, and this row is unknown to the ratchet rather than failed. */
+            nm_.stale[c.op + "  (" + ref_name_ + " refuses the recorded operands too -- " +
+                      ref_why + " -- re-record this fixture)"]++;
+            ++st_.stale;
+            cov_[fi][lib].unknown.insert(row->info->name);
+            release();
+            return;
+        }
         if (s < 0) {
             /* A kernel refusing a geometry its own constraints accepted is a bug in the row
              * (spec §17). */
@@ -1957,7 +1978,8 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
 /* The reference's answer to `base`, written into `out` (a copy of `base` with every written
  * operand's reference replaced): the case drawn as a replay draws it, the reference's host row
  * launched, each output reduced with its sketch. RAD_OK, or an error with `why`. */
-int Replay::record_case(const KfCase& base, KfCase* out, std::string* why) {
+int Replay::record_case(const KfCase& base, KfCase* out, std::string* why, bool* refused) {
+    if (refused) *refused = false;
     *out = base;
     const RadOpSchema* schema = reg_->schema(base.op);
     if (!schema) { *why = "no plugin declares a schema for it"; return RAD_E_NOSCHEMA; }
@@ -2016,6 +2038,7 @@ int Replay::record_case(const KfCase& base, KfCase* out, std::string* why) {
     }
     if (s < 0) {
         *why = std::string(run.row->info->name) + " refused it: " + rad_strerror(s);
+        if (refused) *refused = true;
         return s;
     }
     PhaseTimer pt(&ph_, kb::PH_COMPARE);
@@ -2047,6 +2070,22 @@ std::string today() {
     const std::time_t now = std::time(nullptr);
     std::strftime(day, sizeof day, "%Y-%m-%d", std::gmtime(&now));
     return day;
+}
+
+/* Whether the reference's host row refuses `c`'s recorded operands, as recording it again would
+ * find: asked when a row under test refuses a geometry its constraints accept, once a case. A
+ * reference that cannot be asked (no host row, over budget) does not refuse. */
+bool Replay::reference_refuses(const KfCase& c, std::string* why) {
+    if (!ref_refusal_) {
+        KfCase scratch;
+        std::string w;
+        bool refused = false;
+        (void)record_case(c, &scratch, &w, &refused);
+        ref_refusal_ = refused ? -1 : 1;
+        refusal_why_ = w;
+    }
+    if (ref_refusal_ < 0) *why = refusal_why_;
+    return ref_refusal_ < 0;
 }
 
 int Replay::rerecord() {

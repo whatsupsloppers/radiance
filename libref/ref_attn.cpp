@@ -292,6 +292,13 @@ static int attn_paged_impl(const RadArgs* a, const RadTensor* sinks, int oi,
     if (head_dim <= 0 || gqa <= 0 || block_size <= 0 ||
         (shared_anchor_window && window <= 0)) return RAD_E_SHAPE;
     if (head_dim > REF_HD_MAX) return RAD_E_UNSUPPORTED;
+    /* A cache whose rows carry their own scales (int8, the rotated int4 / int6) is named by
+     * `kv_dtype` and read at its own row width; a tensor of another dtype under that name is not
+     * the cache the caller declared, and read as one it answers a different question. */
+    const uint32_t kv_named = rad_dtype_parse(p_str(a, "kv_dtype", nullptr));
+    if ((kv_named == (uint32_t)RAD_I8 || kv_named == (uint32_t)RAD_I4R ||
+         kv_named == (uint32_t)RAD_I6R) && kv->dtype != kv_named)
+        return RAD_E_DTYPE;
 
     const int64_t kv_heads = kv->rank == 4 ? kv->shape[1] : 0;
     if (kv_heads <= 0) return RAD_E_SHAPE;
