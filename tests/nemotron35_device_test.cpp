@@ -170,7 +170,7 @@ void compare(const char* op, std::vector<Buffer*> b, std::vector<RadParam> param
 }
 }
 TEST(nemotron35_device_position_scale_boundary_and_row_grid_tail) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     for (int M : {4, 65539}) {
         Buffer x(RAD_BF16, M, 5, 19, 2);
         x.fill(3);
@@ -185,7 +185,7 @@ TEST(nemotron35_device_position_scale_boundary_and_row_grid_tail) {
     }
 }
 TEST(nemotron35_device_rotary_pitches_active_rows_and_reference_seams) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     for (bool pix : {false, true})
         for (int D : {64, 128}) {
             const int M = 17, H = 4, K = pix ? 4 : 1;
@@ -215,7 +215,7 @@ TEST(nemotron35_device_rotary_pitches_active_rows_and_reference_seams) {
         }
 }
 TEST(nemotron35_device_merger_ragged_rectangular_images) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     const int M = 32, N = 37;
     Buffer x(RAD_BF16, M, N, 91, 2), y(RAD_BF16, M / 4, N * 4, 307, 2);
     x.fill(91);
@@ -236,7 +236,7 @@ TEST(nemotron35_device_merger_ragged_rectangular_images) {
             {RAD_INT("M", 64), RAD_INT("n", N), RAD_INT("merge", 2), RAD_STR("dtype", "bf16")}, 2);
 }
 TEST(nemotron35_device_attention_ragged_pitches_and_partial_tiles) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     for (int D : {64, 128})
         for (int G : {1, 3, 4})
             for (int M : {1, 17, 73, 129}) {
@@ -256,7 +256,7 @@ TEST(nemotron35_device_attention_ragged_pitches_and_partial_tiles) {
             }
 }
 TEST(nemotron35_device_1b_exact_attention_head_geometry) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     const int M = 49, D = 128, H = 24, G = 3;
     Buffer q(RAD_BF16, M, H * D, H * D + 13), k(RAD_BF16, M, 8 * D, 8 * D + 7),
         v(RAD_BF16, M, 8 * D, 8 * D + 11), o(RAD_BF16, M, H * D, H * D + 5);
@@ -270,7 +270,7 @@ TEST(nemotron35_device_1b_exact_attention_head_geometry) {
             4, D, false);
 }
 TEST(nemotron35_device_combined_tokens_exceed_context_without_splitting_segments) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     const int M = 32770, D = 64;
     Buffer q(RAD_BF16, M, D, D + 3), k(RAD_BF16, M, D, D + 5), v(RAD_BF16, M, D, D + 7),
         o(RAD_BF16, M, D, D + 11);
@@ -287,7 +287,7 @@ TEST(nemotron35_device_combined_tokens_exceed_context_without_splitting_segments
             4, D, true);
 }
 TEST(nemotron35_device_patch_projection_588_tail_and_pitched_rows) {
-    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0) SKIP("no card libr4d runs on");
     for (int M : {1, 17, 65})
         for (int N : {37, 64, 1024}) {
             Buffer a(RAD_BF16, M, 588, 599), w(RAD_BF16, N, 588, 607), y(RAD_BF16, M, N, N + 5);
@@ -301,8 +301,8 @@ TEST(nemotron35_device_patch_projection_588_tail_and_pitched_rows) {
 }
 
 TEST(nemotron35_device_rerank_pool_bf16_sum_rounding_ragged_strides_and_tails) {
-    if (!rad_has_device())
-        SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0)
+        SKIP("no card libr4d runs on");
     for (int N : {7, 37, 257, 4096}) {
         Buffer x(RAD_BF16, 10, N, 2 * N + 3, 2), y(RAD_BF16, 3, N, 2 * N + 7, 2);
         x.fill(3508);
@@ -313,8 +313,8 @@ TEST(nemotron35_device_rerank_pool_bf16_sum_rounding_ragged_strides_and_tails) {
 }
 
 TEST(nemotron35_device_rerank_pool_full_context_and_sequence_grid_boundary) {
-    if (!rad_has_device())
-        SKIP("explicit R9700 card run required");
+    if (rad_use_card_for(KernelPlugin::kernel_path("libr4d").c_str()) < 0)
+        SKIP("no card libr4d runs on");
     for (bool many : {false, true}) {
         const int M = many ? 65539 : 32768, S = many ? M : 3, N = 7;
         Buffer x(RAD_BF16, M, N, 11), y(RAD_BF16, S, N, 13);
