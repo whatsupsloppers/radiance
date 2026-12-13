@@ -1221,13 +1221,37 @@ std::string oracle_name(const Kfixture& fx) {
     return fx.oracle.substr(0, fx.oracle.find('@'));
 }
 
-/* The recorded parameters as a geometry. */
+/* The recorded parameters as a geometry.
+ *
+ * `max_seqlen` is a capacity (RAD_PROLE_CAPACITY): the caller's bound on every sequence of the
+ * cu_seqlens operand, which a kernel may size its grid by (attn_dense). The draw splits the case's
+ * M rows evenly over the recorded number of sequences, so at a swept M a sequence can be longer
+ * than the recorded bound, and a kernel that trusts it leaves the rows past it unwritten. libref
+ * ignores the bound, so raising it to the longest drawn sequence keeps the recorded reference; a
+ * row that serves only shorter sequences then no longer claims the case. */
 Geometry case_geometry(const KfCase& c) {
     Geometry g;
     for (const KfParam& p : c.params) {
         if (p.kind == RAD_P_INT)      g.set_i(p.key, p.i);
         else if (p.kind == RAD_P_F64) g.set_f(p.key, p.d);
         else if (p.kind == RAD_P_STR) g.set_s(p.key, p.s);
+    }
+    long long msl = 0;
+    if (g.get_i("max_seqlen", &msl) && msl > 0 && c.m > 0) {
+        for (const KfOperand& d : c.opd) {
+            if (d.absent || !d.is_index || !d.idx_cu) continue;
+            int64_t n = 1;
+            for (int64_t x : d.shape) n *= x;
+            const int64_t S = n > 1 ? n - 1 : 1;   /* kf_draw's split: cu[i] = i * M / S */
+            int64_t longest = 0;
+            for (int64_t i = 0; i < S; ++i)
+                longest = std::max(longest, ((i + 1) * c.m) / S - (i * c.m) / S);
+            long long cd = 1;
+            if (!g.get_i("cu_div", &cd) || cd < 1) cd = 1;
+            const long long rows = (longest + cd - 1) / cd;
+            if (rows > msl) g.set_i("max_seqlen", rows);
+            break;
+        }
     }
     return g;
 }
