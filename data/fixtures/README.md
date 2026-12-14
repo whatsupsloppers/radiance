@@ -2,8 +2,10 @@
 
 One recording per served container and KV-cache width. Each is `rad-kbench --record` run on a skeleton of the container,
 at the token counts its declare asks for. All were recorded on 2026-11-24 with this tree's rad-kbench (4258a6a20), the host
-backend and libref as the oracle, except qwen3.8-27b-iq8r-dflash_kvi8 and qwen3.8-next-flash-iqr-v4_kvi8, recorded again
-on 2026-12-13 (fixture version 7) once an int8 cache could be described. `kernels.rkb` and `kernels_moe.rkb` in `data/` are
+backend and libref as the oracle, except gemma4-31b-w4a8_kvi8, q38-27b-bf16_kvi8, qwen3.8-27b-iq8r-dflash_kvi8 and
+qwen3.8-next-flash-iqr-v4_kvi8, recorded again on 2026-12-13 (fixture version 7) once an int8 cache could be described.
+gemma4-31b-w4a8 and q38-27b-bf16 came from `data/recipes/gemma4-31b-dense-bf16-w4a8.recipe` (Google's bf16 gemma-4-31B-it,
+no `--draft-model`) and `data/recipes/q38-27b-bf16.recipe`. `kernels.rkb` and `kernels_moe.rkb` in `data/` are
 not repeated here.
 
 Where a model's two cache widths record exactly the same cases (byte-identical files), one file is kept without the
@@ -24,7 +26,9 @@ Recording one (CPU only; a skeleton holds the tables, so a 300 GB container reco
   - minimax-h3-i8: 59301 (CPU reference at up to 59k tokens: about an hour)
 - `HIP_VISIBLE_DEVICES`: qwen3.8-next-flash-iqr-v4, q38-flashnext-bf16 and unlimited-ocr-bf16 need a
   visible card for the declare (`router_gemm_topk_scatter_bf16` initialises a device instance). The reference itself still
-  runs on the host.
+  runs on the host. gemma4-31b-w4a8 needs one too: on the host backend every GPU library counts, so its decode band
+  resolves to libr3d's `gemm_nt_q_w4a8_m16` (the weight as stored) and its prefill bands to libr4d's `gemm_w4a8_*`
+  (libr4d's fragment order), and declare refuses a weight wanted in two stored forms.
 
 Not recorded:
 - minicpm5-2b-bf16: `llama_dense_fp8: rad_arch_declare returned unsupported`.
@@ -40,9 +44,9 @@ Some of these tests fail at 4258a6a20:
   the recorder's fault, not the kernels'**: no hook described an int8 cache, whose rows end in two f16 scales that cannot
   be drawn as codes. libref's and the shared `attn_paged` hooks now describe it at 2*hd+4 bytes with
   `RAD_FILL_KV_SCALES`, and a replay lists these cases as stale ("re-record this fixture"), since libref now refuses a
-  cache whose dtype contradicts `kv_dtype`. qwen3.8-27b-iq8r-dflash_kvi8 and qwen3.8-next-flash-iqr-v4_kvi8 are
-  recorded again and their int8 attention passes on gfx1201 and gfx1102; the other *_kvi8 fixtures await their
-  containers. A recording on the host backend (no card visible) prints a FAIL for every device row it selects, which
+  cache whose dtype contradicts `kv_dtype`. gemma4-31b-w4a8_kvi8, q38-27b-bf16_kvi8, qwen3.8-27b-iq8r-dflash_kvi8 and
+  qwen3.8-next-flash-iqr-v4_kvi8 are recorded again and their int8 attention passes on gfx1201 and gfx1102; the other
+  *_kvi8 fixtures await their containers. A recording on the host backend (no card visible) prints a FAIL for every device row it selects, which
   cannot run there; the recorded answers are libref's and are unaffected;
 - attn_dense_h256_gqa4 is wrong on breeze-tts2 (rel 0.74);
 - qk_norm_rope_bf16 refuses imrope on qwen-image-2.1;
