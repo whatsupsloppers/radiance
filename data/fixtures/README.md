@@ -2,7 +2,9 @@
 
 One recording per served container and KV-cache width. Each is `rad-kbench --record` run on a skeleton of the container,
 at the token counts its declare asks for. All were recorded on 2026-11-24 with this tree's rad-kbench (4258a6a20), the host
-backend and libref as the oracle. `kernels.rkb` and `kernels_moe.rkb` in `data/` are not repeated here.
+backend and libref as the oracle, except qwen3.8-27b-iq8r-dflash_kvi8 and qwen3.8-next-flash-iqr-v4_kvi8, recorded again
+on 2026-12-13 (fixture version 7) once an int8 cache could be described. `kernels.rkb` and `kernels_moe.rkb` in `data/` are
+not repeated here.
 
 Where a model's two cache widths record exactly the same cases (byte-identical files), one file is kept without the
 `_kv` suffix: embeddinggemma2-bf16, hunyuan3d-2-bf16, minimax-h3-i8, qwen-image-2.1-bf16 and qwen-image-2.1-iq8r.
@@ -33,13 +35,15 @@ Replay: `ctest -L kbench_models` runs one `kbench_model_<file>` test per fixture
     rad-kbench --home <home> --max-cases 1 --no-ref --strict --fixture <home>/fixtures/<file>.rkb
 
 Some of these tests fail at 4258a6a20:
-- the i8 KV paged-attention decode/prefill rows refuse their geometry with "non-contiguous operand where contiguity is
-  required", on every *_kvi8 fixture of a model with paged attention. **This is the recorder's fault, not libr4d's.**
-  libref declines to describe an int8 cache (`ref_attn_paged_shape_impl`), libr4d's i8 rows publish no shape hook, and the
-  fallback in `tools/opshapes.cpp` (around line 269) ignores `kv_dtype` and describes a bf16 `[., 2D]` cache. libr4d's
-  `fill_paged_row` (`libr4d/r4d_attn_args.h:99-100`) needs the int8 row stride of 2*hd+4 bytes. So every *_kvi8 attention
-  case in these recordings is really bf16-cache attention. The *_kvi8 fixtures should be re-recorded once the recorder
-  honours `kv_dtype` for i8 KV caches;
+- the *_kvi8 fixtures of a model with paged attention recorded on 2026-11-24 hold a bf16 `[., 2D]` cache under
+  `kv_dtype=i8`, so every attention case in them is really bf16-cache attention, and the int8 rows refuse it. **This was
+  the recorder's fault, not the kernels'**: no hook described an int8 cache, whose rows end in two f16 scales that cannot
+  be drawn as codes. libref's and the shared `attn_paged` hooks now describe it at 2*hd+4 bytes with
+  `RAD_FILL_KV_SCALES`, and a replay lists these cases as stale ("re-record this fixture"), since libref now refuses a
+  cache whose dtype contradicts `kv_dtype`. qwen3.8-27b-iq8r-dflash_kvi8 and qwen3.8-next-flash-iqr-v4_kvi8 are
+  recorded again and their int8 attention passes on gfx1201 and gfx1102; the other *_kvi8 fixtures await their
+  containers. A recording on the host backend (no card visible) prints a FAIL for every device row it selects, which
+  cannot run there; the recorded answers are libref's and are unaffected;
 - attn_dense_h256_gqa4 is wrong on breeze-tts2 (rel 0.74);
 - qk_norm_rope_bf16 refuses imrope on qwen-image-2.1;
 - hc_read_e4m3 is over tolerance, and qsa_work_bf16 describes `nc` as i32[8] where the recording has i32[4], on
