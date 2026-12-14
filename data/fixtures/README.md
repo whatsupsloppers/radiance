@@ -2,8 +2,9 @@
 
 One recording per served container and KV-cache width. Each is `rad-kbench --record` run on a skeleton of the container,
 at the token counts its declare asks for. All were recorded on 2026-11-24 with this tree's rad-kbench (4258a6a20), the host
-backend and libref as the oracle, except gemma4-31b-w4a8_kvi8, q38-27b-bf16_kvi8, qwen3.8-27b-iq8r-dflash_kvi8 and
-qwen3.8-next-flash-iqr-v4_kvi8, recorded again on 2026-12-13 (fixture version 7) once an int8 cache could be described.
+backend and libref as the oracle, except breeze-tts2-bf16_kvi8, gemma4-31b-w4a8_kvi8, minicpm5-2b-iq8r_kvi8,
+minimax-music3-bf16_kvi8, q38-27b-bf16_kvi8, qwen3.8-27b-iq8r-dflash_kvi8 and qwen3.8-next-flash-iqr-v4_kvi8, recorded again
+on 2026-12-13 (fixture version 7) once an int8 cache could be described.
 gemma4-31b-w4a8 and q38-27b-bf16 came from `data/recipes/gemma4-31b-dense-bf16-w4a8.recipe` (Google's bf16 gemma-4-31B-it,
 no `--draft-model`) and `data/recipes/q38-27b-bf16.recipe`. `kernels.rkb` and `kernels_moe.rkb` in `data/` are
 not repeated here.
@@ -44,11 +45,11 @@ Some of these tests fail at 4258a6a20:
   the recorder's fault, not the kernels'**: no hook described an int8 cache, whose rows end in two f16 scales that cannot
   be drawn as codes. libref's and the shared `attn_paged` hooks now describe it at 2*hd+4 bytes with
   `RAD_FILL_KV_SCALES`, and a replay lists these cases as stale ("re-record this fixture"), since libref now refuses a
-  cache whose dtype contradicts `kv_dtype`. gemma4-31b-w4a8_kvi8, q38-27b-bf16_kvi8, qwen3.8-27b-iq8r-dflash_kvi8 and
-  qwen3.8-next-flash-iqr-v4_kvi8 are recorded again and their int8 attention passes on gfx1201 and gfx1102; the other
-  *_kvi8 fixtures await their containers. A recording on the host backend (no card visible) prints a FAIL for every device row it selects, which
-  cannot run there; the recorded answers are libref's and are unaffected;
-- attn_dense_h256_gqa4 is wrong on breeze-tts2 (rel 0.74);
+  cache whose dtype contradicts `kv_dtype`. The seven *_kvi8 fixtures named at the top are recorded again and their
+  int8 attention passes on gfx1201 and gfx1102. d1-3b-text_kvi8 and qwen3.5-0.8b-bf16_kvi8 are not: no recipe here says
+  how their containers were made. q38-flashnext-bf16_kvi8 is upstream's to record again. A recording on the host
+  backend (no card visible) prints a FAIL for every device row it selects, which cannot run there; the recorded answers
+  are libref's and are unaffected;
 - qk_norm_rope_bf16 refuses imrope on qwen-image-2.1;
 - hc_read_e4m3 is over tolerance, and qsa_work_bf16 describes `nc` as i32[8] where the recording has i32[4], on
   qwen3.8-next-flash;
