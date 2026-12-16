@@ -93,6 +93,21 @@ set(R3D_UNITS
   # libhalo's windowed paged attention (scalar split-KV and wave-matrix), head_dim 256 / gqa 2 and
   # 512 / gqa 8, bf16 and int8 caches.
   "r3dh_attn_window|"
+  # libhalo's Nemotron embedder attention (halo_nemotron_bf16.hip): the three-pass eager
+  # whole-segment attention at head_dim 64 and 128, pitched active rows.
+  "r3dh_nemotron|"
+  # libhalo's SAM tower attention (halo_sam_attn_bf16.hip): windowed tiles with a decomposed
+  # relative-position term, head_dim 64, SIMT and WMMA paths.
+  "r3dh_sam_attn|"
+  # libr4d's UMT5 signed relative-position attention (r4d_attn_dense_bf16.hip's UMT5 section):
+  # pure scalar, head_dim 64, up to 512 tokens a sequence.
+  "r3dh_attn_umt5|"
+  # libr4d's Inkling 2 block-attention residuals (r4d_inkling.hip's attn_res_mix3/4 section):
+  # three- and four-query mixes sharing states and cur reads, pure scalar.
+  "r3dh_attn_res_mix|"
+  # libhalo's wide-head dense kernel (halo_attn_gen.hip) at head_dim 640 and 1024: libr4d's
+  # attn_dense_h640/h1024 rows' gfx11 instantiation (the kernel is HD-generic, the LDS fixed).
+  "r3dh_attn_wide|"
   # Absorbed MLA: the per-head projections (absorb/expand through the shared latent weight).
   "r3d_mla_project|"
   # Dense causal latent attention over a paged [latent | rope] cache: a wave a (row, head), the
@@ -122,6 +137,7 @@ set(R3D_UNITS
   "r3dh_hc_bf16|"
   "r3dh_hc_read|"
   "r3dh_logits_gemm_bf16|"
+  "r3dh_scale_rows|"
   "r3d_gdn_conv_recurrent_update_had|"
   # The conv+recurrent fold over a tree verify (libr4d's TREE kernel): anchor form, the state in
   # registers stays the anchor and each row is computed from it in low-rank form.

@@ -481,6 +481,17 @@ int r3d_shape_quant_act_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc*
     R3D_PICK(list);
 }
 
+/* scale_rows: x [M, n], one scalar a row -- [M] or [M, 1], the extent is the row count either
+ * way -- an optional [M, n] add, and y [M, n]. Mirrors the shared description (kernelcommon's
+ * shape_scale_rows), hand-written here like its neighbours. */
+int r3d_shape_scale_rows(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = { opd(D, M, n), opd(D, M), opd(D, M, n), opd(D, M, n) };
+    R3D_PICK(list);                                                  /* x, s, add, y */
+}
+
 /* The per-group int8 the i8a8 GEMM reads: the fp8 quantiser's extents with int8 codes. */
 /* The Hadamard-rotated int8: the same three planes as quant_act_i8 (x, q, scale), no row sums. */
 
@@ -1257,4 +1268,54 @@ int r3d_shape_sample_typical(const RadParam* p, int n_p, int o, RadOpdDesc* out)
 }
 int r3d_shape_sample_xtc(const RadParam* p, int n_p, int o, RadOpdDesc* out) {
     return r3d_shape_narrow(p, n_p, o, out);
+}
+
+/* ==================================================================== wave 2 (worker F)
+ *
+ * The Inkling 2 residuals and the ERNIE-5.5 HCA/VHA rows' hooks, ported from
+ * kernelcommon/rad_gpu_shapes.h's r4d instantiations: the same operand lists, read through this
+ * file's gi/act_dt helpers (rad_gpu_shapes.h exports pi/dt_act only to its prefixed includes).
+ */
+
+int r3d_shape_attn_res_mix3(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t n  = gi(p, n_p, "n", 0);
+    const int64_t nS = gi(p, n_p, "n_state", 0);
+    if (M <= 0 || n <= 0 || nS < 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(dt, nS > 0 ? nS : 1, M, n), /* states */
+        opd(dt, M, n),                   /* cur */
+        opd((uint32_t)RAD_F32, n),       /* q0 */
+        opd((uint32_t)RAD_F32, n),       /* q1 */
+        opd((uint32_t)RAD_F32, n),       /* q2 */
+        opd(dt, M, n),                   /* y0 */
+        opd(dt, M, n),                   /* y1 */
+        opd(dt, M, n),                   /* y2 */
+        opd((uint32_t)RAD_F32, n),       /* w0 */
+        opd((uint32_t)RAD_F32, n),       /* w1 */
+        opd((uint32_t)RAD_F32, n),       /* w2 */
+    };
+    R3D_PICK(l);
+}
+
+int r3d_shape_attn_res_mix4(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t n  = gi(p, n_p, "n", 0);
+    const int64_t nS = gi(p, n_p, "n_state", 0);
+    if (M <= 0 || n <= 0 || nS < 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    const RadOpdDesc l[] = {
+        opd(dt, nS > 0 ? nS : 1, M, n), /* states */
+        opd(dt, M, n),                   /* cur */
+        opd((uint32_t)RAD_F32, n),       /* q0 */
+        opd((uint32_t)RAD_F32, n),       /* q1 */
+        opd((uint32_t)RAD_F32, n),       /* q2 */
+        opd((uint32_t)RAD_F32, n),       /* q3 */
+        opd(dt, M, n),                   /* y0 */
+        opd(dt, M, n),                   /* y1 */
+        opd(dt, M, n),                   /* y2 */
+        opd(dt, M, n),                   /* y3 */
+    };
+    R3D_PICK(l);
 }
