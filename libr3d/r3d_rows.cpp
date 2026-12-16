@@ -485,6 +485,47 @@ static int halo_gemm_tune_valid(const RadParam* p, int n_p, const RadParam* c, i
     return (K % (sk * unit)) == 0;
 }
 
+/* The bf16x12 rows: the skinny kernel's wv, sk and mb, and `form`, how an iteration loads its
+ * activation (r3dh_gemm_bf16x12_nt_m64.hip). PRE holds an iteration's activation fragments beside
+ * its weight loads, MT * 32 VGPRs, so it exists at two row tiles or fewer. No npw or nt: the kernel
+ * reads neither. Only sk changes the bytes. */
+static const int64_t kGemmX12Form[] = { 0, 1, 2 };
+static const RadTunable tGemmBf16x12[] = {
+  { "wv",   kHaloGemmWv, NELEM(kHaloGemmWv), 1, "waves per block; wv*sk*32 must stay inside the block bound" },
+  { "sk",   kHaloGemmSk, NELEM(kHaloGemmSk), 0, "split-K segment count, reduced in LDS. 0 = the shape's own ladder" },
+  { "mb",   kHaloGemmMb, NELEM(kHaloGemmMb), 0, "16-row tiles one block covers; grid.y is ceil(ceil(M/16)/mb). 0 = all of them" },
+  { "form", kGemmX12Form, NELEM(kGemmX12Form), 0,
+    "1 = the activation loaded per block; 2 = an iteration's with its weight (PRE), mb <= 2 only. "
+    "0 = PRE where a block covers two row tiles or fewer" },
+};
+
+/* The bf16x12 rows': the skinny rule at the unit of a 32-block -- whole blocks, the band pins
+ * dtype bf16x12 -- and PRE at two row tiles or fewer. mb 0 is the law's, which is one tile in the
+ * decode band; where it resolves above two the launch refuses PRE. */
+static int r3dh_tune_valid_gemm_bf16x12(const RadParam* p, int n_p, const RadParam* c, int n_c) {
+    long long form = 0, mb = 0;
+    for (int i = 0; i < n_c; ++i) {
+        if (c[i].kind != RAD_P_INT) continue;
+        if      (!std::strcmp(c[i].key, "form")) form = c[i].ival;
+        else if (!std::strcmp(c[i].key, "mb"))   mb = c[i].ival;
+    }
+    if (form == 2 && mb > 2) return 0;
+    long long wv = 1, sk = 0;
+    for (int i = 0; i < n_c; ++i) {
+        if (c[i].kind != RAD_P_INT) continue;
+        if      (!std::strcmp(c[i].key, "wv")) wv = c[i].ival;
+        else if (!std::strcmp(c[i].key, "sk")) sk = c[i].ival;
+    }
+    if (sk <= 0) return 1;                       /* the law decides, legally */
+    if (wv * sk * 32 > 1024) return 0;
+    long long K = 0;
+    for (int i = 0; i < n_p; ++i) {
+        if (p[i].kind == RAD_P_INT && !std::strcmp(p[i].key, "K")) K = p[i].ival;
+    }
+    if (K <= 0) return 1;                        /* K is not pinned in this band: cannot say */
+    return (K % (sk * 32)) == 0;
+}
+
 /* The tuned point of libhalo's skinny GEMM rows, read back for the r3dh_ units (r3dh_args.h:364
  * declares it; the struct is HaloGemmCfg's layout). */
 struct R3dhGemmCfg { int wv, sk, mb, npw, nt; };
@@ -496,6 +537,12 @@ extern "C" void r3dh_cfg_gemm(const RadArgs* a, R3dhGemmCfg* out) {
     out->nt  = TUNE(a, tHaloGemmSkinny, "nt");
 }
 extern "C" void halo_cfg_gemm(const RadArgs* a, R3dhGemmCfg* out) { r3dh_cfg_gemm(a, out); }
+
+
+/* The bf16x12 GEMM's activation-load form (the rows' `form` axis; r3dh_args.h declares it). */
+extern "C" int r3dh_cfg_bf16x12_form(const RadArgs* a) {
+    return TUNE(a, tGemmBf16x12, "form");
+}
 
 /* ------------------------------------------------------------------- all-reduce launch geometry
  *
@@ -780,6 +827,12 @@ extern "C" int r3dh_rad_layout_iqr_vocab(const RadParam*, int, int, const RadEnc
 extern "C" int r3dh_rad_relayout_iqr_vocab(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
 extern "C" int r3dh_rad_unrelayout_iqr_vocab(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
 static const RadConstraint cLogitsVocabIqr[] = { C_DIV("n_embd", 256), C_IN("dtype", "bf16") };
+/* The IQR lm-head row (logits_gemm_iqr): the entry lives in r3d_logits_gemm_i8.hip beside the
+ * i8 row's; the hooks are the r3dh IQR family r3dh_iqr_layout.cpp generates. */
+extern "C" int r3d_rad_logits_gemm_iqr(const RadArgs*, RadStream);
+extern "C" int r3dh_rad_layout_iqr_logits(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+extern "C" int r3dh_rad_relayout_iqr_logits(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+extern "C" int r3dh_rad_unrelayout_iqr_logits(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
 #endif
 
 /* The gather's and scatter's dtype, and a row wide enough for a lane to own a pair. */
@@ -901,11 +954,42 @@ static const RadConstraint cMoeGemmI8A8[] = {
     C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"),
     C_GE("a_group", 128), C_LE("a_group", 256), C_DIV("a_group", 128),
 };
-/* moe_gemm_q dtype w4nl64a8i8h / w4nl32a8i8h (libhalo's cMoeGemmW4I8 narrowed to the codebook names;
- * a_group is bounded, not listed: C_IN is for string parameters; the shim serves 128 and 256). */
+/* The same dtype's a_group=256 band, on r3dh's two-class int8-expert launch (the mod4 row's kernel),
+ * which folds one activation scale per 256 of K (kModeAg2). Bounded, not listed: `a_group` is an
+ * int, and a C_IN string list on an int parameter matches nothing. */
+static const RadConstraint cMoeGemmI8A8Ag2[] = {
+    C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"),
+    C_GE("a_group", 256), C_LE("a_group", 256),
+};
+/* moe_gemm_q dtype w4a8i8 / w4a8i8h / w4nl64a8i8h / w4nl32a8i8h (libhalo's cMoeGemmW4I8's four
+ * names, as the mod4 row's list; the entry r3dh_rad_moe_gemm_w4a8i8 dispatches all four -- forms
+ * 1 to 3); a_group is bounded, not listed: C_IN is for string parameters; the shim serves 128 and
+ * 256). */
 static const RadConstraint cMoeGemmW4nl[] = { C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128),
     C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1), C_EQ("group", 128),
-    C_IN("dtype", "w4nl64a8i8h w4nl32a8i8h"), C_GE("a_group", 128), C_LE("a_group", 256) };
+    C_IN("dtype", "w4a8i8 w4a8i8h w4nl64a8i8h w4nl32a8i8h"), C_GE("a_group", 128),
+    C_LE("a_group", 256) };
+/* The four-class (mod 4) forms of the same kernels, over moe_gemm_q_mod4: libhalo's constraint
+ * bands verbatim, except `a_group` -- the op declares it an int, and a C_IN string list on an int
+ * parameter matches nothing (check_table refuses it), so the "128 256" list becomes the bounded
+ * range cMoeGemmW4nl already uses for the same gap. */
+static const RadConstraint cMoeGemmW4[] = {
+    C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_EQ("group", 128),
+    C_IN("dtype", "w4a8 w4a8h w4nla8h w4nl64a8h w4nl32a8h w5nl64a8h"),
+};
+static const RadConstraint cMoeGemmI8[] = {
+    C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"),
+    C_GE("a_group", 128), C_LE("a_group", 256),
+};
+static const RadConstraint cMoeGemmW4I8[] = {
+    C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_EQ("group", 128),
+    C_IN("dtype", "w4a8i8 w4a8i8h w4nl64a8i8h w4nl32a8i8h"), C_GE("a_group", 128),
+    C_LE("a_group", 256),
+};
 static const RadConstraint cMoeGemmW4A4[] = { C_IN("dtype", "w4a4"), C_GE("n_expert", 1),
                                                 C_GE("top_k", 1) };
 static const RadConstraint cMoeGather[] = { C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1),
@@ -940,6 +1024,11 @@ static const RadConstraint cMoeGemmBf16[] = { C_IN("dtype", "bf16"), C_GE("n_exp
 static const RadConstraint cLogitsGemm[] = { C_GE("M", 1), C_GE("n_vocab", 1),
                                              C_DIV("n_embd", 32) };
 static const RadConstraint cLogitsGemmI8[] = { C_DIV("n_embd", 128), C_IN("dtype", "bf16") };
+/* logits_gemm_bf16_wmma: the verify/draft band the f32-logits WMMA form serves. n_embd on the 16
+ * (the WMMA k-step), M capped at 64, the head read on the wave-matrix. Mirrors libr4d's
+ * cLogitsGemmWmma. */
+static const RadConstraint cLogitsGemmWmma[] = { C_GE("M", 17), C_LE("M", 64), C_DIV("n_embd", 16),
+                                                 C_IN("dtype", "bf16") };
 /* The quantised GEMM above decode heights. Here `dtype` is the operand scheme (gemm_q_shape
  * switches on it), so C_IN filters rows, unlike logits_gemm, where the band's dtype names the
  * activation. M >= 17 complements gemm_nt_q_fp8a8_m16's M <= 16; a higher floor would leave batched
@@ -958,7 +1047,6 @@ static const RadConstraint cGemmQMxfp4a8M16[]  = { C_IN("dtype", "mxfp4a8"),
 static const RadConstraint cGemmQMxfp4a8Tiled[] = { C_IN("dtype", "mxfp4a8"),
                                                     C_GE("M", 17),
                                                     C_DIV("K", 128) };
-
 /* The symmetric int4 / int8 weight grids at decode heights: the block is the weight's scale group
  * (128) and the band is M <= 16. No row serves the 8-bit grid at prefill heights. */
 static const RadConstraint cGemmQW4A8M16[]  = { C_IN("dtype", "w4a8"),
@@ -1446,6 +1534,9 @@ static const RadConstraint cAttnDenseH512G8[] = {
 static const RadConstraint cAttnDenseH384[] = {
     C_EQ("head_dim", 384), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
+/* The dense lattice's remaining (head_dim, gqa) pairs, halo_attn_dense_bf16.hip's and
+ * halo_attn_gen.hip's wide kernel's (wave 2's port of libhalo's table; the kernels are the same
+ * units libr3d already compiles for the h80/h128/h384 rows). */
 static const RadConstraint cAttnDenseH512[] = {
     C_EQ("head_dim", 512), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
@@ -1568,6 +1659,15 @@ extern "C" int halo_rad_layout_w2a8(const RadParam*, int, int, const RadEncoding
 extern "C" int halo_rad_relayout_w2a8(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
 extern "C" int halo_rad_gemm_bf16_m64(const RadArgs*, RadStream);
 extern "C" int halo_rad_gemm_bf16_tiled(const RadArgs*, RadStream);
+/* The bf16 GEMM over a bf16x12 weight (r3dh_gemm_bf16x12_nt_m64.hip) and its weight hooks
+ * (r3dh_bf16x12_layout.cpp, the natural-k-order stored form). */
+extern "C" int r3dh_rad_gemm_bf16x12_m16(const RadArgs*, RadStream);
+extern "C" int r3dh_rad_gemm_bf16x12_m64(const RadArgs*, RadStream);
+extern "C" int r3dh_rad_gemm_bf16x12_tiled(const RadArgs*, RadStream);
+extern "C" int64_t r3dh_rad_gemm_bf16x12_tiled_scratch(const RadArgs*);
+extern "C" int r3dh_rad_layout_bf16x12(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+extern "C" int r3dh_rad_relayout_bf16x12(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+extern "C" int r3dh_rad_unrelayout_bf16x12(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
 static const RadConstraint cHaloGemmNt[] = {
     C_LE("M", 16), C_DIV("K", 256), C_IN("dtype", "bf16"),
 };
@@ -1582,15 +1682,77 @@ static const RadConstraint cHaloGemmNt64[] = {
 static const RadConstraint cHaloGemmNtTiled[] = {
     C_GE("M", 65), C_LE("M", 65536), C_GE("N", 128), C_DIV("K", 64), C_IN("dtype", "bf16"),
 };
+/* gemm_nt_multi: up to three bf16 gemm_nt at one M and K in one launch. libr4d's dispatcher over
+ * libr3d's halo bf16 kernels: the tiled leg where its band starts (M > 64, N >= 128, K % 64), the
+ * m64 leg below (it serves any M, as its row's band says). */
+static const RadConstraint cGemmNtMulti[] = {
+    C_GE("M", 1), C_DIV("K", 16), C_GE("N0", 1), C_IN("dtype", "bf16"),
+};
+extern "C" int r3d_rad_gemm_nt_multi(const RadArgs* a, RadStream s) {
+    if (!a || !a->t || a->n_t < 5) return RAD_E_INVAL;
+    const int64_t K = rad_args_geti_or(a, "K", 0), M = rad_args_geti_or(a, "M", 0);
+    const char* dt = rad_args_gets(a, "dtype");
+    if (K <= 0 || M <= 0 || !dt || std::strcmp(dt, "bf16")) return RAD_E_UNSUPPORTED;
+    int64_t N[3] = { 0, 0, 0 };
+    int n = 0;
+    for (int i = 0; i < 3; ++i) {
+        const char* key = i == 0 ? "N0" : i == 1 ? "N1" : "N2";
+        N[i] = rad_args_geti_or(a, key, 0);
+        if (N[i] <= 0) break;
+        if (!rad_arg_in(a, 1 + i) || !rad_arg_in(a, 4 + i)) return RAD_E_INVAL;
+        ++n;
+    }
+    if (n == 0) return RAD_E_SHAPE;
+    const RadTensor* in[2] = { rad_arg_in(a, 0), rad_arg_in(a, 7) };
+    for (int i = 0; i < n; ++i) {
+        const char* key = i == 0 ? "src0" : i == 1 ? "src1" : "src2";
+        const int src = (int)rad_args_geti_or(a, key, 0);
+        if (src < 0 || src > 1 || !in[src]) return RAD_E_INVAL;
+        const RadParam ps[] = { RAD_INT("M", M), RAD_INT("N", N[i]), RAD_INT("K", K),
+                                RAD_STR("dtype", "bf16") };
+        const RadTensor ts[] = { *in[src], *rad_arg_in(a, 1 + i), *rad_arg_in(a, 4 + i) };
+        RadArgs sub = *a;
+        sub.t = ts; sub.n_t = 3; sub.p = ps; sub.n_p = (int)(sizeof ps / sizeof ps[0]);
+        const bool tiled = M > 64 && N[i] >= 128 && K % 64 == 0;
+        const int rc = tiled ? halo_rad_gemm_bf16_tiled(&sub, s) : halo_rad_gemm_bf16_m64(&sub, s);
+        if (rc < 0) return rc;
+    }
+    return RAD_OK;
+}
+/* The same GEMM over a bf16x12 weight (r3dh_gemm_bf16x12_nt_m64.hip): the skinny bands, K in whole
+ * 32-blocks. The M <= 16 row is the m64 row under its own name, so decode has a tuning entry of
+ * its own. */
+static const RadConstraint cGemmNtBf16x12M16[] = {
+    C_LE("M", 16), C_DIV("K", 32), C_IN("dtype", "bf16x12"),
+};
+static const RadConstraint cGemmNtBf16x12[] = {
+    C_LE("M", 65536), C_DIV("K", 32), C_IN("dtype", "bf16x12"),
+};
+/* Its prefill row: gemm_nt_bf16_tiled_halo's band, over the weight unpacked into scratch. */
+static const RadConstraint cGemmNtBf16x12Tiled[] = {
+    C_GE("M", 65), C_LE("M", 65536), C_GE("N", 128), C_DIV("K", 64), C_IN("dtype", "bf16x12"),
+};
 /* libhalo's bf16 logits_gemm (r3dh_logits_gemm_bf16.hip): a workgroup a vocabulary column; the native row stays. */
 extern "C" int r3dh_rad_logits_gemm(const RadArgs*, RadStream);
+/* The f32-logits WMMA form of the same projection (../libhalo/halo_gemm_bf16_nt_m64.hip): the
+ * 17..64 band on the wave-matrix, the lm_head read as the container stores it. */
+extern "C" int halo_rad_logits_gemm_bf16_wmma(const RadArgs*, RadStream);
 static const RadConstraint cHaloLogitsGemm[] = { C_GE("M", 1), C_GE("n_vocab", 1), C_DIV("n_embd", 8),
                                                  C_IN("dtype", "bf16") };
+/* libhalo's bf16 logits_gemm column form (r3dh_logits_gemm_bf16.hip): a wave per four vocabulary
+ * columns at n_embd 4096 exactly, byte-identical to the row above; it outranks that row on its
+ * band the way the halo pair does. */
+extern "C" int r3dh_rad_logits_gemm_cols(const RadArgs*, RadStream);
+static const RadConstraint cLogitsGemmCols[] = { C_EQ("n_embd", 4096), C_IN("dtype", "bf16") };
 /* libhalo's moe_scatter and moe_gather (../libhalo/halo_moe.hip); the native rows stay. */
 extern "C" int halo_rad_moe_scatter(const RadArgs*, RadStream);
 extern "C" int64_t halo_rad_moe_scatter_scratch(const RadArgs*);
 extern "C" int halo_rad_moe_gather(const RadArgs*, RadStream);
 extern "C" int64_t halo_rad_moe_gather_scratch(const RadArgs*);
+/* libhalo's moe_scatter_inv and moe_gather_inv (../libhalo/halo_moe.hip): the sort that also
+ * writes the inverse slot table, and the gather that reads it instead of rebuilding the table. */
+extern "C" int halo_rad_moe_scatter_inv(const RadArgs*, RadStream);
+extern "C" int halo_rad_moe_gather_inv(const RadArgs*, RadStream);
 /* libhalo's activation quantiser (r3dh_quant_act_fp8.hip): the chained form of had_quant_act_i8g. The native row stays. */
 extern "C" int halo_rad_had_quant_act_i8g(const RadArgs*, RadStream);
 static const RadConstraint cHaloArGather2[] = {
@@ -2329,11 +2491,23 @@ ROW_DEV_NOTUNE("moe_scatter_halo", "moe_scatter", "moe",
     "i32 throughout",
     R3D_PRIO_ONLY + 10, cMoeScatter, halo_rad_moe_scatter, halo_rad_moe_scatter_scratch, nullptr, nullptr, nullptr),
 
+ROW_DEV_NOTUNE("moe_scatter_inv_i32", "moe_scatter_inv", "moe",
+    "moe_scatter's stable counting sort, also writing every slot's row in the sort: the table moe_gather_inv reads instead of rebuilding it",
+    "n_expert <= 512; one launch at M*top_k <= 1024 and three above it",
+    "i32 throughout; the fifth operand is the inverse table, -1 for a slot the sort dropped",
+    R3D_PRIO_ONLY, cMoeScatter, halo_rad_moe_scatter_inv, halo_rad_moe_scatter_scratch, nullptr, nullptr, nullptr),
+
 ROW_DEV_NOTUNE("moe_gather_halo", "moe_gather", "moe",
     "the weighted scatter back to token order, summing a token's slots in ascending slot order",
     "any M and n; the inverse permutation is built in scratch rather than searched",
     "bf16 in and out",
     R3D_PRIO_ONLY + 10, cMoeGather, halo_rad_moe_gather, halo_rad_moe_gather_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("moe_gather_inv_bf16", "moe_gather_inv", "moe",
+    "moe_gather over the slot table moe_scatter_inv wrote: no prepass and no scan of the sort",
+    "any M and n; the decode kernel up to 512 slots, the prefill forms above, as moe_gather_halo",
+    "bf16 in and out, f32 or bf16 routing weights",
+    R3D_PRIO_ONLY, cMoeGather, halo_rad_moe_gather_inv, nullptr, nullptr, nullptr, nullptr),
 
  /* ------------------------------------------------------------------ r3d_moe_gemm_q.hip
   *
@@ -2351,6 +2525,14 @@ ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
     "N a multiple of 16 a part and of the trellis's run, K a multiple of 128, group 128, at most 512 experts; a computed trellis (tcq_code=mad) of two to six bits under one f32 scale a row",
     "i8 activation with an f32 scale per (row, 128 or 256 of K), each expert an IQR weight (codes, the code's constants) and its scales (f32 a row, f32 a 128-K block), /fwht128 against had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
     R3D_PRIO_ONLY, cMoeGemmIqr, r3dh_rad_moe_gemm_iqr, r3dh_rad_moe_gemm_iqr_scratch, r3dh_rad_layout_moe_iqr, r3dh_rad_relayout_moe_iqr, nullptr, r3dh_rad_unrelayout_moe_iqr),
+/* The four-class twin: moe_gemm_q_mod4 carries the same kernel at ncls 4. r3d's e4m3 mod4 row
+ * (moe_gemm_q_mod4_e4m3) constrains only n_expert, so the two rows tie on an i8a8h band; the
+ * resolver breaks ties to the row declared first, and this one is declared before it. */
+ROW_DEV_NOTUNE("moe_gemm_iqr_mod4", "moe_gemm_q_mod4", "moe",
+    "moe_gemm_iqr over four classes of experts by number mod 4: the same kernel, each run reading its class's table",
+    "as moe_gemm_iqr, every class",
+    "as moe_gemm_iqr",
+    R3D_PRIO_ONLY, cMoeGemmIqr, r3dh_rad_moe_gemm_iqr_mod4, r3dh_rad_moe_gemm_iqr_scratch, r3dh_rad_layout_moe_iqr_mod4, r3dh_rad_relayout_moe_iqr_mod4, nullptr, r3dh_rad_unrelayout_moe_iqr_mod4),
 #endif
  ROW_DEV("moe_gemm_q_e4m3", "moe_gemm_q", "moe",
     "The grouped quantised GEMM over the model's fp8a8f32 experts: y[i] = a[sorted_tok[i]/top_k] @ w_e^T with a per-(row, grid-of-K) scale fold, e the expert of sorted row i",
@@ -2395,6 +2577,21 @@ ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
     "16 (or 8) sorted rows per block, eight (or four) waves of 16 columns; the block walks its expert runs, the padding rows reading the run's first; K % 128 (% 256 at a_group 256), N % 64, a_group 128 or 256; the even experts are entry e/2 of `w` / `w_scale`, the odd of `w_odd` / `w_odd_scale`; token or sorted a",
     "I8 row-major weight tables with a bf16 w_scale per (row, 128 of K); int8 a with an f32 a_scale per (row, 128 or 256 of K); bf16 y in sorted order; bit-exact against the reference's quant_dot order",
     R3D_PRIO_ONLY, cMoeGemmI8A8, tMoeGemmQW4, NELEM(tMoeGemmQW4), nullptr, nullptr, nullptr, r3d_rad_moe_gemm_i8a8, nullptr, nullptr, nullptr, nullptr, nullptr),
+   /* ------------------------------------------------------------------ r3dh_moe_gemm_q.hip
+   *
+   * The a_group=256 band of the int8-expert GEMM: the libhalo-derived kernel the mod4 row's i8a8
+   * form launches (r3dh_rad_moe_gemm_i8a8, the plain two-class twin of its _mod4), which folds one
+   * activation scale per 256 of K (kModeAg2) -- an int8 activation quantised as IQ8R's are. The
+   * native shim's row above stops at a_group 128; this row carries the band over, as libhalo's one
+   * row does. No layout hook (the stored form is the mod4 row's: row-major codes, bf16 weight
+   * scale per (row, 128 of K), f32 activation scale per (row, a_group of K)); check_moe_i8a8_ag256
+   * numerics runs it by value.
+   */
+  ROW_DEV_NOTUNE("moe_gemm_i8a8_ag256", "moe_gemm_q", "moe",
+    "The grouped int8 GEMM over the expert-sorted rows, at one activation scale per 256 of K: y[i] = a[sorted_tok[i]/top_k] @ w_e^T, e the expert of sorted row i; int8 codes on both sides, each 128-block of K summed exactly and folded by (sub * scale_a) * scale_w in f32, the activation scale shared by its pair of 128-blocks",
+    "as moe_gemm_i8a8, but K % 256 and a_group 256: the libhalo kernel's launches (the decode-band run grid or the prefill grid by the band), the same two-class tables",
+    "as moe_gemm_i8a8, but an f32 a_scale per (row, 256 of K)",
+    R3D_PRIO_ONLY, cMoeGemmI8A8Ag2, r3dh_rad_moe_gemm_i8a8, r3dh_rad_moe_gemm_q_scratch, nullptr, nullptr, nullptr),
   /* ------------------------------------------------------------------ r3dh_moe_gemm_q.hip
    *
    * The grouped codebook-int4 GEMM against an int8 activation, libhalo's `moe_gemm_w4a8i8` kernels
@@ -2409,6 +2606,34 @@ ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
     "libhalo's moe_gemm_w4a8i8 launches: a GEMV up to four rows an expert, the 16-row (tile, run) decode grid or the run-aligned / uniform 32-row prefill forms by the band; K % 128 and K % a_group, N % 64, a_group 128 or 256; the even experts are entry e/2 of `w` / `w_scale`, the odd of `w_odd` / `w_odd_scale`; token or sorted a",
     "libhalo's moe_gemm_w4a8i8 planes: row-major nibble codes (permuted for the staging) of the w4nl table, E4M3 scale per (row, 64 or 32 of K) under the fixed 2^-13; int8 a with an f32 a_scale per (row, a_group of K); bf16 y in sorted order; every level exact in f16, the sums exact in f32, the fold as the reference",
     R3D_PRIO_ONLY, cMoeGemmW4nl, r3dh_rad_moe_gemm_w4a8i8, r3dh_rad_moe_gemm_w4a8_scratch, halo_rad_layout_moe_w4, halo_rad_relayout_moe_w4, nullptr, halo_rad_unrelayout_moe_w4),
+  /* ------------------------------------------------------------------ r3dh_moe_gemm_q.hip (mod 4)
+   *
+   * The same kernels over FOUR weight-table classes by the expert's number mod 4: class q holds the
+   * experts e with e % 4 == q at [N_q, K_q], defaulting to class 0's. libhalo's rows verbatim; the
+   * i8a8 one carries no layout hook (check_table refuses a layout without a relayout, and
+   * kernelcommon has no relayout_i8_mod4 to mirror) and no operand description (the shared
+   * four-class shape helper lives behind rad_gpu_shapes.h's prefix branch, unreachable here), so
+   * it skips at the row loop. On dtype i8a8h the band overlaps
+   * moe_gemm_iqr_mod4's; libhalo declares i8a8_mod4 first, but this file's iqr_mod4 (batch 1) sits
+   * earlier, so the tie breaks the other way here -- disclosed, not chased.
+   */
+ROW_DEV_NOTUNE("moe_gemm_w4a8_mod4", "moe_gemm_q_mod4", "moe",
+    "moe_gemm_w4a8 over four classes of experts by number mod 4: the same kernel, each run reading its class's table",
+    "as moe_gemm_w4a8, every class",
+    "as moe_gemm_w4a8",
+    R3D_PRIO_ONLY, cMoeGemmW4, r3dh_rad_moe_gemm_w4a8_mod4, r3dh_rad_moe_gemm_w4a8_scratch, halo_rad_layout_moe_w4_mod4, halo_rad_relayout_moe_w4_mod4, nullptr, halo_rad_unrelayout_moe_w4_mod4),
+
+ROW_DEV_NOTUNE("moe_gemm_i8a8_mod4", "moe_gemm_q_mod4", "moe",
+    "moe_gemm_i8a8 over four classes of experts by number mod 4: the same kernel, each run reading its class's table",
+    "as moe_gemm_i8a8, every class",
+    "as moe_gemm_i8a8",
+    R3D_PRIO_ONLY, cMoeGemmI8, r3dh_rad_moe_gemm_i8a8_mod4, r3dh_rad_moe_gemm_q_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("moe_gemm_w4a8i8_mod4", "moe_gemm_q_mod4", "moe",
+    "moe_gemm_w4a8i8 over four classes of experts by number mod 4: the same kernel, each run reading its class's table",
+    "as moe_gemm_w4a8i8, every class",
+    "as moe_gemm_w4a8i8",
+    R3D_PRIO_ONLY, cMoeGemmW4I8, r3dh_rad_moe_gemm_w4a8i8_mod4, r3dh_rad_moe_gemm_w4a8_scratch, halo_rad_layout_moe_w4_mod4, halo_rad_relayout_moe_w4_mod4, nullptr, halo_rad_unrelayout_moe_w4_mod4),
    /* ------------------------------------------------------------------ r3d_moe_gemm_w4a4.hip
    *
    * The grouped int4xint4 GEMM: the two's-complement int4 weight AND int4 activation, one 128-block
@@ -2530,6 +2755,10 @@ ROW_DEV("gemm_nt_q_w8a8_m16", "gemm_nt_q", "gemm",
     r3d_i8_gemm::halo_iq8r_tiled,
     r3d_i8_gemm::halo_i8a8_m16,
     r3d_i8_gemm::halo_i8a8_tiled,
+    r3d_i8_gemm::halo_i8a8_rb8,
+    r3d_i8_gemm::halo_i8a8_rb32,
+    r3d_i8_gemm::container_row,
+    r3d_i8_gemm::multi_m16,
 
     
 
@@ -3123,11 +3352,43 @@ ROW_DEV_NOTUNE("logits_gemm_bf16_halo", "logits_gemm", "vocab",
     "bf16 x and lm_head, F32 LOGITS OUT, fp32 accumulate",
     R3D_PRIO_VOCAB_M1 + 10, cHaloLogitsGemm, r3dh_rad_logits_gemm, nullptr, nullptr, nullptr, r3d_shape_logits_gemm_bf16),
 
+ROW_DEV_NOTUNE("logits_gemm_bf16_cols", "logits_gemm", "vocab",
+    "logits_gemm_bf16_halo with a wave per four vocabulary columns: lane l runs that row's threads 32q + l in turn, so each column keeps its k chunks, lane butterfly and wave order",
+    "any M and any vocabulary; n_embd 4096 exactly; the activation's row pitch whole 16 bytes",
+    "bf16 x and lm_head, F32 LOGITS OUT, fp32 accumulate. BYTE-IDENTICAL to logits_gemm_bf16_halo",
+    R3D_PRIO_VOCAB_M1 + 15, cLogitsGemmCols, r3dh_rad_logits_gemm_cols, nullptr, nullptr, nullptr, r3d_shape_logits_gemm_bf16),
+/* logits_gemm_bf16_wmma: the f32-logits WMMA form of the lm_head projection for the verify/draft
+ * band (17 <= M <= 64). The body is halo_gemm_bf16_nt_m64_body with an f32 store (CT = float);
+ * the lm_head is read as the container stores it (bf16 rows, row-major), no layout hook, exactly
+ * as libr4d's row carries none. Opt-in by priority (R3D_PRIO_LOGITS_WMMA = 40, under the scalar
+ * row's R3D_PRIO_VOCAB_M1 = 60), so the scalar row wins wherever both apply; the value section
+ * verifies the kernel regardless. NOT byte-identical to logits_gemm_bf16 (WMMA summation order). */
+ROW_DEV_NOTUNE("logits_gemm_bf16_wmma", "logits_gemm", "vocab",
+    "logits_gemm_bf16 on the wave-matrix for the verify/draft band: a wave a 16-column tile, the weight fragment reused over the MT 16-row tiles, no split reduction",
+    "17 <= M <= 64, dense rows, n_embd a multiple of 16",
+    "bf16 x and lm_head, F32 LOGITS OUT, fp32 accumulate. NOT byte-identical to logits_gemm_bf16: the WMMA summation order differs (opt-in row, off by default)",
+    R3D_PRIO_LOGITS_WMMA, cLogitsGemmWmma, halo_rad_logits_gemm_bf16_wmma, nullptr, nullptr, nullptr, r3d_shape_logits_gemm_bf16),
+
 ROW_DEV_NOTUNE("logits_gemm_i8", "logits_gemm", "vocab",
     "the lm_head projection over an int8 head: C[M, n_vocab] f32 = x[M, n_embd] @ dequant(W)^T, i8 codes and each row's own bf16 scale per 128 columns in the row's tail",
     "any M, n_embd a multiple of 128 (the group the scales are taken over); the stored row is padded to 16 bytes so the uint4 load stays aligned",
     "bf16 x, i8 head with a bf16 scale per ROW per 128 columns stored in the row's tail, F32 LOGITS OUT, fp32 accumulate; the stored bytes are libhalo's, so a .rad loads unchanged",
     R3D_PRIO_VOCAB_M1, cLogitsGemmI8, r3d_rad_logits_gemm_i8, nullptr, r3d_layout_i8_logits, r3d_relayout_i8_logits, nullptr),
+
+/* libhalo's IQR head row (halo_rows.cpp:2640), declared after logits_gemm_i8 as libhalo declares
+ * it, under the dense-IQR gate: the layout hooks are the r3dh IQR family r3dh_iqr_layout.cpp
+ * generates (macro names verified in the built library), which exists only with gfx1100. The
+ * band is logits_gemm_i8's -- libhalo's row reuses cLogitsGemmFp8, whose content cLogitsGemmI8
+ * already is -- and the priority libhalo's HALO_PRIO_LOGITS_FP8 (60) is r3d's R3D_PRIO_VOCAB_M1.
+ * The row carries the hook trio (layout, relayout, unrelayout) as libhalo's does. The entry and
+ * hook declarations live beside the vocab IQR block above. */
+#ifdef R3D_DENSE_IQR
+ROW_DEV_NOTUNE("logits_gemm_iqr", "logits_gemm", "vocab",
+    "logits_gemm_i8 over an IQR head kept at its codes' width: each lane's sixteen codes read at their width and looked up in the head's table by byte permutes, then the int8 head's matvec or WMMA tile",
+    "logits_gemm_fp8's: any M, n_embd a multiple of 128",
+    "bf16 x, an IQR head (r3dh_iqr.h's lm form: 2- to 6-bit codes indexing an int8 table, a bf16 scale per ROW per 128 columns in the row's tail), F32 LOGITS OUT, fp32 accumulate",
+    R3D_PRIO_VOCAB_M1, cLogitsGemmI8, r3d_rad_logits_gemm_iqr, nullptr, r3dh_rad_layout_iqr_logits, r3dh_rad_relayout_iqr_logits, nullptr, r3dh_rad_unrelayout_iqr_logits),
+#endif
 
 /* ------------------------------------------------------------------ r3d_gemm_fp8a8_tiled.hip
  *
@@ -3179,6 +3440,38 @@ ROW_DEV("gemm_nt_bf16_tiled_halo", "gemm_nt", "gemm",
     "M > 64; N >= 128; K a multiple of 64; fragment rows past M or N clamped, never stored",
     "bf16 A / W / C, fp32 accumulate. BYTE-IDENTICAL to gemm_bf16_nt_m64: the same WMMA sequence a tile and the same split count, the slices summed in the same order from 0.f",
     R3D_PRIO_GEMM_M16 + 10, cHaloGemmNtTiled, ROW(tHaloGemmBf16Tiled), nullptr, nullptr, nullptr, halo_rad_gemm_bf16_tiled, nullptr, nullptr, nullptr, r3d_shape_gemm_nt),
+
+/* Up to three gemm_nt over one or two activations at one M and K, one launch: the dispatcher above
+ * (r3d_rad_gemm_nt_multi) runs each slice through the row a single gemm_nt would select for its N
+ * at this M, so each slice's bytes are that gemm_nt's. No operand description of its own: the
+ * slices' shapes are the single-gemm rows' (the selftest's hand builder feeds them). */
+ROW_DEV_NOTUNE("gemm_bf16_nt_multi", "gemm_nt_multi", "gemm",
+    "up to three gemm_nt over one or two activations at one M and K, one launch",
+    "M >= 1; K%16; N0, N1, N2 runtime; bf16",
+    "bf16 A / W / C, fp32 accumulate; each slice's bytes are that gemm_nt's",
+    R3D_PRIO_ONLY, cGemmNtMulti, r3d_rad_gemm_nt_multi, nullptr, nullptr, nullptr, nullptr),
+/* The bf16 GEMM over a bf16x12 weight. The layout hook lays the four planes out for the kernel
+ * (r3dh_bf16x12_layout.cpp). No operand description: the weight is a stored form whose size the hook
+ * owns, and a fill is no valid packed weight. */
+ROW_DEV("gemm_bf16x12_nt_m16", "gemm_nt", "gemm",
+    "gemm_bf16x12_nt_m64 at M <= 16, under its own name so the decode band has its own tuning entry",
+    "M <= 16; K divisible by SK*32; N, K otherwise runtime",
+    "bf16 A / C, bf16x12 W (12.25 bits a value, lossless), fp32 accumulate. BYTE-IDENTICAL to gemm_nt_bf16_m64_halo over the decoded weight at the same wv, sk and mb",
+    R3D_PRIO_GEMM_M16 + 15, cGemmNtBf16x12M16, ROW(tGemmBf16x12), r3dh_tune_valid_gemm_bf16x12, nullptr, nullptr, r3dh_rad_gemm_bf16x12_m16, nullptr, r3dh_rad_layout_bf16x12, r3dh_rad_relayout_bf16x12, nullptr, r3dh_rad_unrelayout_bf16x12),
+
+ROW_DEV("gemm_bf16x12_nt_m64", "gemm_nt", "gemm",
+    "skinny GEMM C[M,N] = A[M,K] @ W[N,K]^T over a bf16x12 weight: each B fragment rebuilt bit for bit from a sign-and-mantissa byte and a 4-bit exponent offset a value and its 32-block's exponent, or read from the escape table, then the WMMA sequence, split and reduction",
+    "any M -- MT row tiles a block and grid.y covers the rest; K divisible by SK*32; the PRE form at MB <= 2",
+    "bf16 A / C, bf16x12 W (12.25 bits a value, lossless), fp32 accumulate. BYTE-IDENTICAL to gemm_nt_bf16_m64_halo over the decoded weight at the same wv, sk and mb, in either form",
+    R3D_PRIO_GEMM_M16 + 5, cGemmNtBf16x12, ROW(tGemmBf16x12), r3dh_tune_valid_gemm_bf16x12, nullptr, nullptr, r3dh_rad_gemm_bf16x12_m64, nullptr, r3dh_rad_layout_bf16x12, r3dh_rad_relayout_bf16x12, nullptr, r3dh_rad_unrelayout_bf16x12),
+
+/* The prefill row stores the weight with the same hooks: every band of an op reads one stored
+ * form. */
+ROW_DEV("gemm_bf16x12_nt_tiled", "gemm_nt", "gemm",
+    "the same GEMM at prefill row counts: the weight rebuilt bit for bit into the op's scratch as bf16, then gemm_nt_bf16_tiled_halo over it at gemm_bf16x12_nt_m64's untuned split",
+    "M > 64; N >= 128; K a multiple of 64; scratch of N*K bf16",
+    "bf16 A / C, bf16x12 W (12.25 bits a value, lossless), fp32 accumulate. BYTE-IDENTICAL to gemm_bf16x12_nt_m64 untuned, and to gemm_nt_bf16_tiled_halo over the decoded weight at the same split",
+    R3D_PRIO_GEMM_M16 + 10, cGemmNtBf16x12Tiled, ROW(tHaloGemmBf16Tiled), nullptr, nullptr, nullptr, r3dh_rad_gemm_bf16x12_tiled, r3dh_rad_gemm_bf16x12_tiled_scratch, r3dh_rad_layout_bf16x12, r3dh_rad_relayout_bf16x12, nullptr, r3dh_rad_unrelayout_bf16x12),
 
 
 ROW_DEV("ar_twoshot_3rank_exact", "all_reduce", "ar",
@@ -3612,9 +3905,14 @@ extern "C" int rad_kernel_chain(int i) {
     static const char* const kChained[] = {
         /* bf16 GEMM, m16 and m64 (r3dh_gemm_bf16_nt_m16.hip, r3dh_gemm_bf16_nt_m64.hip) */
         "gemm_nt_bf16_m16_halo", "gemm_nt_bf16_m64_halo",
+        /* ...and the same GEMM over a bf16x12 weight at decode heights (its prefill row,
+         * gemm_bf16x12_nt_tiled, stays plain) */
+        "gemm_bf16x12_nt_m16", "gemm_bf16x12_nt_m64",
         /* int8 GEMM at the decode heights (r3dh_gemm_i8a8.hip) */
         "gemm_nt_q_i8a8_halo_m16", "gemm_nt_q_iq8r_halo_m16",
         "gemm_nt_q_w2a8_halo",
+        /* the int8 K-parallel multi-slice row (r3dh_gemm_i8a8.hip's kpar tile) */
+        "gemm_i8a8_multi_m16",
         /* iqr GEMM, m64 and the gated m16 (r3dh_gemm_iqr.hip) */
         "gemm_nt_q_iqr_m64", "gemm_nt_q_gated_iqr_m16",
         /* moe GEMM over iqr weights (r3dh_moe_gemm_iqr.hip) */

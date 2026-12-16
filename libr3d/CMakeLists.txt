@@ -118,6 +118,7 @@ set(R3D_UNITS
   "r3d_gemm_wa16_nt_m64|"
   "r3dh_gdn_recurrent_update|"
   "r3dh_gemm_i8a8|"
+  "r3dh_gemm_bf16x12_nt_m64|"
   "r3dh_gemm_w2a8_nt|"
   "r3dh_hc_bf16|"
   "r3dh_hc_read|"
@@ -212,7 +213,7 @@ list(APPEND R3D_SRC
 # host C++ that includes neither r3d.h nor hip_runtime.h, so the tables compile and can be inspected
 # without ROCm. On every gfx11 target the dense and routed IQR rows add their reversible host weight
 # layouts.
-set(R3D_DECLARATION r3d_rows.cpp r3d_shapes.cpp r3d_fuse.cpp
+set(R3D_DECLARATION r3d_rows.cpp r3d_shapes.cpp r3d_fuse.cpp r3dh_bf16x12_layout.cpp
                     ${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_layout.cpp
                     ${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_fp8_layout.cpp)
 list(APPEND R3D_SRC ${CMAKE_CURRENT_SOURCE_DIR}/r3d_gemm_iqr.hip)

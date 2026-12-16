@@ -51,6 +51,18 @@ enum {
      * vocab row. */
     R3D_PRIO_VOCAB_M1 = 60,
 
+    /* logits_gemm_bf16_wmma: the f32-logits WMMA form of the lm_head, opt-in by priority as
+     * libr4d ranks it (R4D_PRIO_LOGITS_WMMA = 40, under its scalar logits row). The scalar
+     * logits_gemm_bf16 row is R3D_PRIO_VOCAB_M1 = 60, so the default 40 keeps the same
+     * relationship; a build opts in with -DR3D_LOGITS_WMMA_PRIO above 60. The wmma row is also
+     * selected where the scalar row's n_embd % 32 band does not reach (n_embd % 16, not % 32),
+     * and its value section verifies the kernel regardless of selection. */
+#ifdef R3D_LOGITS_WMMA_PRIO
+    R3D_PRIO_LOGITS_WMMA = R3D_LOGITS_WMMA_PRIO,
+#else
+    R3D_PRIO_LOGITS_WMMA = 40,
+#endif
+
     /* An fp8 weight row and an int8 weight row never compete: no dtype string reaches both, and
      * the container's encoding picks which is legal. */
     R3D_PRIO_GEMM_FP8 = 60,
@@ -241,9 +253,15 @@ int r3d_rad_moe_gemm_w4a8(const RadArgs* a, RadStream s);
 
 /* --- r3d_moe_gemm_i8a8.hip: the grouped GEMM with int8 experts / int8 activation. */
 int r3d_rad_moe_gemm_i8a8(const RadArgs* a, RadStream s);
-/* --- r3dh_moe_gemm_q.hip + r3dh_moe_gemv.hip, r3dh_moe_w4_layout.cpp: libhalo's moe_gemm_w4a8i8, renamed. */
+/* --- r3dh_moe_gemm_q.hip + r3dh_moe_gemv.hip: libhalo's moe_gemm_w4a8i8, renamed. The moe_w4
+ * layout hooks (base and mod4) are kernelcommon/rad_gpu_layout.h's, via libhalo/halo_layout.cpp. */
 int r3dh_rad_moe_gemm_w4a8i8(const RadArgs* a, RadStream s);
 int64_t r3dh_rad_moe_gemm_w4a8_scratch(const RadArgs* a);
+int r3dh_rad_moe_gemm_w4a8_mod4(const RadArgs* a, RadStream s);
+int r3dh_rad_moe_gemm_w4a8i8_mod4(const RadArgs* a, RadStream s);
+int r3dh_rad_moe_gemm_i8a8_mod4(const RadArgs* a, RadStream s);
+int r3dh_rad_moe_gemm_i8a8(const RadArgs* a, RadStream s);
+int64_t r3dh_rad_moe_gemm_q_scratch(const RadArgs* a);
 int halo_rad_layout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                            const int* sel, const RadTensor* pl, int n, RadLayout* out);
 int halo_rad_relayout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
@@ -252,10 +270,27 @@ int halo_rad_relayout_moe_w4(const RadParam* p, int n_p, int operand, const RadE
 int halo_rad_unrelayout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                                const int* sel, const void* src, int64_t src_bytes,
                                const RadTensor* pl, int n);
+int halo_rad_layout_moe_w4_mod4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                const int* sel, const RadTensor* pl, int n, RadLayout* out);
+int halo_rad_relayout_moe_w4_mod4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                  const int* sel, const RadTensor* pl, int n, void* dst,
+                                  int64_t dst_bytes);
+int halo_rad_unrelayout_moe_w4_mod4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                    const int* sel, const void* src, int64_t src_bytes,
+                                    const RadTensor* pl, int n);
 
 /* --- r3dh_moe_gemm_iqr.hip, r3dh_moe_gemm_iqr_layout.cpp: libhalo's moe_gemm_iqr (IQR experts, gfx1100 only), renamed. */
 int r3dh_rad_moe_gemm_iqr(const RadArgs* a, RadStream s);
 int64_t r3dh_rad_moe_gemm_iqr_scratch(const RadArgs* a);
+int r3dh_rad_moe_gemm_iqr_mod4(const RadArgs* a, RadStream s);
+int r3dh_rad_layout_moe_iqr_mod4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                 const int* sel, const RadTensor* pl, int n, RadLayout* out);
+int r3dh_rad_relayout_moe_iqr_mod4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                   const int* sel, const RadTensor* pl, int n, void* dst,
+                                   int64_t dst_bytes);
+int r3dh_rad_unrelayout_moe_iqr_mod4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                     const int* sel, const void* src, int64_t src_bytes,
+                                     const RadTensor* pl, int n);
 int r3dh_rad_layout_moe_iqr(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                             const int* sel, const RadTensor* pl, int n, RadLayout* out);
 int r3dh_rad_relayout_moe_iqr(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
