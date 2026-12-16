@@ -1200,16 +1200,81 @@ static const RadConstraint cAttnDecodeH256Gqa2Bf16[] = {
     C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
-/* libhalo's windowed kernels: any q_len, causal or not, `window` a runtime field (head_dim 256 / gqa 2 and 512 / gqa 8 as Gemma 4 asks). They rank below the decode rows. */
+/* libhalo's windowed kernels: any q_len, causal or not, `window` a runtime field (head_dim 256 / gqa 2 and 512 / gqa 8 as Gemma 4 asks; head_dim 128 / gqa 1 and 4 over the int8 cache -- Unlimited-OCR's MHA decoder and LFM3's sliding layers, worker A's h128 i8 lattice). They rank below the decode rows. */
 #define R3D_WIN_C(NAME, HD, G, KV, WMIN)                                                           \
     static const RadConstraint NAME[] = {                                                          \
         C_EQ("head_dim", HD), C_EQ("gqa", G), C_EQ("block_size", 16), C_GE("causal", 0),           \
         C_GE("window", WMIN), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),                       \
     };
+R3D_WIN_C(cWinH128G1I8, 128, 1, "i8", 0)
+R3D_WIN_C(cWinH128G4I8, 128, 4, "i8", 0)
 R3D_WIN_C(cWinH256G2Bf16, 256, 2, "bf16", 0)
 R3D_WIN_C(cWinH256G2I8, 256, 2, "i8", 0)
 R3D_WIN_C(cWinH512G8Bf16, 512, 8, "bf16", 0)
 R3D_WIN_C(cWinH512G8I8, 512, 8, "i8", 0)
+/* The rest of libhalo's window lattice (halo_rows.cpp's HALO_WIN_C), the qrow rows' half of it:
+ * the same geometries at the bf16 and int8 caches, the E4M3 leg dropped. h256 at gqa 4 and 8 take
+ * a window only (C_GE 1), leaving the window-0 band to the gqa8 decode rows above, as in libhalo;
+ * every other geometry here is the qrow rows' alone. */
+R3D_WIN_C(cWinH128G1Bf16, 128, 1, "bf16", 0)
+R3D_WIN_C(cWinH128G4Bf16, 128, 4, "bf16", 0)
+R3D_WIN_C(cWinH128G16Bf16, 128, 16, "bf16", 0)
+R3D_WIN_C(cWinH128G16I8, 128, 16, "i8", 0)
+R3D_WIN_C(cWinH256G1Bf16, 256, 1, "bf16", 0)
+R3D_WIN_C(cWinH256G1I8, 256, 1, "i8", 0)
+R3D_WIN_C(cWinH256G4Bf16, 256, 4, "bf16", 1)
+R3D_WIN_C(cWinH256G4I8, 256, 4, "i8", 1)
+R3D_WIN_C(cWinH256G8Bf16, 256, 8, "bf16", 1)
+R3D_WIN_C(cWinH256G8I8, 256, 8, "i8", 1)
+R3D_WIN_C(cWinH512G1Bf16, 512, 1, "bf16", 0)
+R3D_WIN_C(cWinH512G1I8, 512, 1, "i8", 0)
+R3D_WIN_C(cWinH512G2Bf16, 512, 2, "bf16", 0)
+R3D_WIN_C(cWinH512G2I8, 512, 2, "i8", 0)
+R3D_WIN_C(cWinH512G4Bf16, 512, 4, "bf16", 0)
+R3D_WIN_C(cWinH512G4I8, 512, 4, "i8", 0)
+R3D_WIN_C(cWinH512G16Bf16, 512, 16, "bf16", 0)
+R3D_WIN_C(cWinH512G16I8, 512, 16, "i8", 0)
+#undef R3D_WIN_C
+
+/* ------------------------------------------------------------------ libhalo's windowed family
+ * (worker D's port): the constraints of the windowed h256 gqa 8 pair, attn_paged_sink,
+ * attn_paged_rel and attn_paged_anchor_window, mirroring libhalo's row table row for row. The
+ * kernels are libhalo's -- r3dh_attn_window.hip re-ported from its 2.6.0 body and
+ * r3dh_attn_rel.hip ported verbatim; the rows sit in kKernels[] below. */
+
+/* attn_paged at h256 gqa 8, windowed: window 0 stays on the prefill and decode rows (libhalo's
+ * WMIN 1 for this geometry), so these two carry every sliding-layer step of Gemma 4's text model.
+ * attn_paged_sink reuses the windowed geometries' constraints, as libhalo's table does; DSpark's
+ * anchor family uses the same geometries with a positive window required. */
+#define R3D_WIN_C(NAME, HD, G, KV, WMIN)                                                           \
+    static const RadConstraint NAME[] = {                                                          \
+        C_EQ("head_dim", HD), C_EQ("gqa", G), C_EQ("block_size", 16), C_GE("causal", 0),           \
+        C_GE("window", WMIN), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),                       \
+    };
+R3D_WIN_C(cWinH64G8Bf16, 64, 8, "bf16", 0)
+R3D_WIN_C(cWinH64G8I8, 64, 8, "i8", 0)
+R3D_WIN_C(cSinkH128G8Bf16, 128, 8, "bf16", 0)
+R3D_WIN_C(cSinkH128G8I8, 128, 8, "i8", 0)
+R3D_WIN_C(cAnchorH128G1Bf16, 128, 1, "bf16", 1)
+R3D_WIN_C(cAnchorH128G1I8, 128, 1, "i8", 1)
+R3D_WIN_C(cAnchorH128G3Bf16, 128, 3, "bf16", 1)
+R3D_WIN_C(cAnchorH128G3I8, 128, 3, "i8", 1)
+R3D_WIN_C(cAnchorH256G1Bf16, 256, 1, "bf16", 1)
+R3D_WIN_C(cAnchorH256G1I8, 256, 1, "i8", 1)
+R3D_WIN_C(cAnchorH256G2Bf16, 256, 2, "bf16", 1)
+R3D_WIN_C(cAnchorH256G2I8, 256, 2, "i8", 1)
+R3D_WIN_C(cAnchorH256G4Bf16, 256, 4, "bf16", 1)
+R3D_WIN_C(cAnchorH256G4I8, 256, 4, "i8", 1)
+R3D_WIN_C(cAnchorH256G8Bf16, 256, 8, "bf16", 1)
+R3D_WIN_C(cAnchorH256G8I8, 256, 8, "i8", 1)
+R3D_WIN_C(cAnchorH512G1Bf16, 512, 1, "bf16", 1)
+R3D_WIN_C(cAnchorH512G1I8, 512, 1, "i8", 1)
+R3D_WIN_C(cAnchorH512G2Bf16, 512, 2, "bf16", 1)
+R3D_WIN_C(cAnchorH512G2I8, 512, 2, "i8", 1)
+R3D_WIN_C(cAnchorH512G4Bf16, 512, 4, "bf16", 1)
+R3D_WIN_C(cAnchorH512G4I8, 512, 4, "i8", 1)
+R3D_WIN_C(cAnchorH512G8Bf16, 512, 8, "bf16", 1)
+R3D_WIN_C(cAnchorH512G8I8, 512, 8, "i8", 1)
 #undef R3D_WIN_C
 /* attn_paged_qrow_tree: the window rows' geometry, causal only (a tree mask is defined on a causal
  * row) and one verify block at most (q_len * gqa <= 64). */
@@ -1221,6 +1286,46 @@ static const RadConstraint cWinTreeH256G2I8[] = {
     C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
+/* The rest of libhalo's qrow_tree lattice (halo_rows.cpp's HALO_WIN_TREE_PAIR): the same kernel at
+ * the geometries libhalo serves, one verify block at most as above (q_len * gqa <= 64, the kernel
+ * stages the block's parents once). libhalo's tree rows carry no q_len bound; libr3d keeps its own
+ * band, as the h256 gqa 2 pair above does. */
+#define R3D_WIN_TREE_C(NAME, HD, G, KV)                                                            \
+    static const RadConstraint NAME[] = {                                                          \
+        C_GE("window", 0), C_EQ("head_dim", HD), C_EQ("gqa", G), C_EQ("block_size", 16),           \
+        C_EQ("causal", 1), C_LE("q_len", 64 / (G)), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV), \
+    };
+R3D_WIN_TREE_C(cWinTreeH256G1Bf16, 256, 1, "bf16")
+R3D_WIN_TREE_C(cWinTreeH256G1I8, 256, 1, "i8")
+R3D_WIN_TREE_C(cWinTreeH256G4Bf16, 256, 4, "bf16")
+R3D_WIN_TREE_C(cWinTreeH256G4I8, 256, 4, "i8")
+R3D_WIN_TREE_C(cWinTreeH256G8Bf16, 256, 8, "bf16")
+R3D_WIN_TREE_C(cWinTreeH256G8I8, 256, 8, "i8")
+R3D_WIN_TREE_C(cWinTreeH512G1Bf16, 512, 1, "bf16")
+R3D_WIN_TREE_C(cWinTreeH512G1I8, 512, 1, "i8")
+R3D_WIN_TREE_C(cWinTreeH512G2Bf16, 512, 2, "bf16")
+R3D_WIN_TREE_C(cWinTreeH512G2I8, 512, 2, "i8")
+R3D_WIN_TREE_C(cWinTreeH512G4Bf16, 512, 4, "bf16")
+R3D_WIN_TREE_C(cWinTreeH512G4I8, 512, 4, "i8")
+R3D_WIN_TREE_C(cWinTreeH512G8Bf16, 512, 8, "bf16")
+R3D_WIN_TREE_C(cWinTreeH512G8I8, 512, 8, "i8")
+#undef R3D_WIN_TREE_C
+/* The open-ended window (attn_paged_ahead, attn_paged_qrow_ahead): non-causal, a window of at
+ * least one -- libhalo's HALO_WIN_AHEAD_C at h256, the kernel's FWD instances. */
+#define R3D_WIN_AHEAD_C(NAME, HD, G, KV)                                                           \
+    static const RadConstraint NAME[] = {                                                          \
+        C_EQ("head_dim", HD), C_EQ("gqa", G), C_EQ("block_size", 16), C_EQ("causal", 0),           \
+        C_GE("window", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),                          \
+    };
+R3D_WIN_AHEAD_C(cWinAheadH256G1Bf16, 256, 1, "bf16")
+R3D_WIN_AHEAD_C(cWinAheadH256G1I8, 256, 1, "i8")
+R3D_WIN_AHEAD_C(cWinAheadH256G2Bf16, 256, 2, "bf16")
+R3D_WIN_AHEAD_C(cWinAheadH256G2I8, 256, 2, "i8")
+R3D_WIN_AHEAD_C(cWinAheadH256G4Bf16, 256, 4, "bf16")
+R3D_WIN_AHEAD_C(cWinAheadH256G4I8, 256, 4, "i8")
+R3D_WIN_AHEAD_C(cWinAheadH256G8Bf16, 256, 8, "bf16")
+R3D_WIN_AHEAD_C(cWinAheadH256G8I8, 256, 8, "i8")
+#undef R3D_WIN_AHEAD_C
 /* attn_decode_ghq_h256_gqa{6,8}_i8: the plain rows' geometry plus gate_had_quant_i8g's
  * sigmoid-only group-128 quantiser. */
 static const RadConstraint cAttnDecodeGhqH256G6I8[] = {
@@ -1446,6 +1551,9 @@ static const RadConstraint cAttnDenseH512G8[] = {
 static const RadConstraint cAttnDenseH384[] = {
     C_EQ("head_dim", 384), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
+/* The dense lattice's remaining (head_dim, gqa) pairs, halo_attn_dense_bf16.hip's and
+ * halo_attn_gen.hip's wide kernel's (wave 2's port of libhalo's table; the kernels are the same
+ * units libr3d already compiles for the h80/h128/h384 rows). */
 static const RadConstraint cAttnDenseH512[] = {
     C_EQ("head_dim", 512), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
@@ -2849,6 +2957,40 @@ R3D_WIN_ROW(512, 8, bf16kv, bf16, cWinH512G8Bf16, "bf16", r3d_shape_attn_paged)
 R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
 #undef R3D_WIN_ROW
 
+/* The plain attn_window half of libhalo's window lattice (halo_rows.cpp's HALO_WIN_ROW plain half)
+ * at the geometries the qrow lattice below already serves: the window kernels of
+ * r3dh_attn_window.hip landed with the qrow rows' entries (R3DH_WIN_DEF / DEF2 -- Muse Glimmer's
+ * 32-over-2 sliding layers at h128 gqa 16, the Gemma 4 12B's full layers at h512 gqa 16, and the
+ * rest of the lattice), and the plain rows were left to this wave, as the R3D_QROW_ROW comment
+ * states. Same launches, constraints and operand descriptions as the macro above's plain half; the
+ * qrow twin is not repeated here. */
+#define R3D_WIN_PLAIN_ROW(HD, G, KVN, KVS, C, KVDOC, SH)                                             \
+{ "attn_window_h" #HD "_gqa" #G "_" #KVN, "attn_paged", "attn",                                   \
+  "paged attention, any window, causal or not; split-KV with a merge where tiles are few",        \
+  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
+  "bf16 query, " KVDOC " kv cache, bf16 out, f32 partials",                                        \
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_WINDOW,                                                         \
+  ROW(C), NOTUNE,                                                                                  \
+  nullptr, nullptr, r3dh_rad_attn_window_h##HD##_gqa##G##_##KVS,                                   \
+  r3dh_rad_attn_window_h##HD##_scratch,                                                             \
+  nullptr, nullptr,                                                                                \
+  SH },
+R3D_WIN_PLAIN_ROW(128, 16, bf16kv, bf16, cWinH128G16Bf16, "bf16", r3d_shape_attn_paged)
+R3D_WIN_PLAIN_ROW(128, 16, i8kv, i8, cWinH128G16I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+R3D_WIN_PLAIN_ROW(256, 1, bf16kv, bf16, cWinH256G1Bf16, "bf16", r3d_shape_attn_paged)
+R3D_WIN_PLAIN_ROW(256, 1, i8kv, i8, cWinH256G1I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+R3D_WIN_PLAIN_ROW(256, 4, bf16kv, bf16, cWinH256G4Bf16, "bf16", r3d_shape_attn_paged)
+R3D_WIN_PLAIN_ROW(256, 4, i8kv, i8, cWinH256G4I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+R3D_WIN_PLAIN_ROW(512, 1, bf16kv, bf16, cWinH512G1Bf16, "bf16", r3d_shape_attn_paged)
+R3D_WIN_PLAIN_ROW(512, 1, i8kv, i8, cWinH512G1I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+R3D_WIN_PLAIN_ROW(512, 2, bf16kv, bf16, cWinH512G2Bf16, "bf16", r3d_shape_attn_paged)
+R3D_WIN_PLAIN_ROW(512, 2, i8kv, i8, cWinH512G2I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+R3D_WIN_PLAIN_ROW(512, 4, bf16kv, bf16, cWinH512G4Bf16, "bf16", r3d_shape_attn_paged)
+R3D_WIN_PLAIN_ROW(512, 4, i8kv, i8, cWinH512G4I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+R3D_WIN_PLAIN_ROW(512, 16, bf16kv, bf16, cWinH512G16Bf16, "bf16", r3d_shape_attn_paged)
+R3D_WIN_PLAIN_ROW(512, 16, i8kv, i8, cWinH512G16I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+#undef R3D_WIN_PLAIN_ROW
+
 /* The tree verify: the same two h256 gqa2 launches with TREE, reading spec_parent (operand 8) and
  * masking each row to itself and its ancestors. q at its own row pitch. */
 ROW_DEV_NOTUNE("attn_qrow_tree_h256_gqa2_i8", "attn_paged_qrow_tree", "attn",
@@ -2861,6 +3003,157 @@ ROW_DEV_NOTUNE("attn_qrow_tree_h256_gqa2_bf16kv", "attn_paged_qrow_tree", "attn"
     "head_dim 256, 2 queries per kv head, paged block 16, causal, q_len*gqa <= 64",
     "bf16 query (any row pitch), bf16 kv cache, i32 spec_parent, bf16 out, f32 partials",
     R3D_PRIO_ONLY, cWinTreeH256G2Bf16, r3dh_rad_attn_window_tree_h256_gqa2_bf16, r3dh_rad_attn_window_h256_scratch, nullptr, nullptr, r3d_shape_attn_paged_tree),
+
+/* libhalo's qrow_tree lattice at the rest of its geometries (HALO_WIN_TREE_PAIR, the E4M3 leg
+ * dropped): the same window kernel with TREE, one verify block at most. */
+#define R3D_QROW_TREE_ROW(HD, G, KVN, KVS, C, KVDOC, SH)                                          \
+{ "attn_qrow_tree_h" #HD "_gqa" #G "_" #KVN, "attn_paged_qrow_tree", "attn",                       \
+  "paged attention over a tree verify, q at its own row pitch, any window",                        \
+  "head_dim " #HD ", " #G " queries per kv head, paged block 16, causal, q_len*gqa <= 64",         \
+  "bf16 query (any row pitch), " KVDOC " kv cache, i32 spec_parent, bf16 out, f32 partials",       \
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,                                                                \
+  ROW(C), NOTUNE,                                                                                  \
+  nullptr, nullptr, r3dh_rad_attn_window_tree_h##HD##_gqa##G##_##KVS,                              \
+  r3dh_rad_attn_window_h##HD##_scratch,                                                             \
+  nullptr, nullptr, SH },
+#define R3D_QROW_TREE_PAIR(HD, GQ)                                                                \
+    R3D_QROW_TREE_ROW(HD, GQ, bf16kv, bf16, cWinTreeH##HD##G##GQ##Bf16, "bf16",                    \
+                      r3d_shape_attn_paged_tree)                                                  \
+    R3D_QROW_TREE_ROW(HD, GQ, i8kv, i8, cWinTreeH##HD##G##GQ##I8,                                  \
+                      "int8 (an f16 scale of K and of V per token and head)",                      \
+                      r3d_shape_attn_paged_i8_tree)
+R3D_QROW_TREE_PAIR(256, 1) R3D_QROW_TREE_PAIR(256, 4) R3D_QROW_TREE_PAIR(256, 8)
+R3D_QROW_TREE_PAIR(512, 1) R3D_QROW_TREE_PAIR(512, 2) R3D_QROW_TREE_PAIR(512, 4)
+R3D_QROW_TREE_PAIR(512, 8)
+#undef R3D_QROW_TREE_PAIR
+#undef R3D_QROW_TREE_ROW
+
+/* The qrow half of libhalo's window lattice (halo_rows.cpp's HALO_WIN_ROW, the E4M3 leg dropped):
+ * the window kernels of r3dh_attn_window.hip under attn_paged_qrow alone, q at its own row pitch.
+ * The plain attn_window rows for these geometries are libhalo's attn_paged rows, left to a later
+ * wave; the two geometries r3d already serves -- h256 gqa 2 and h512 gqa 8 -- are not repeated. */
+#define R3D_QROW_ROW(HD, G, KVN, KVS, C, KVDOC, SH)                                               \
+{ "attn_qrow_h" #HD "_gqa" #G "_" #KVN, "attn_paged_qrow", "attn",                                \
+  "paged attention reading q at its own row pitch, any window, causal or not",                    \
+  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
+  "bf16 query (any row pitch), " KVDOC " kv cache, bf16 out, f32 partials",                        \
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,                                                                \
+  ROW(C), NOTUNE,                                                                                  \
+  nullptr, nullptr, r3dh_rad_attn_window_h##HD##_gqa##G##_##KVS,                                   \
+  r3dh_rad_attn_window_h##HD##_scratch,                                                             \
+  nullptr, nullptr, SH },
+#define R3D_QROW_PAIR(HD, GQ)                                                                      \
+    R3D_QROW_ROW(HD, GQ, bf16kv, bf16, cWinH##HD##G##GQ##Bf16, "bf16", r3d_shape_attn_paged)      \
+    R3D_QROW_ROW(HD, GQ, i8kv, i8, cWinH##HD##G##GQ##I8,                                           \
+                 "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+R3D_QROW_PAIR(128, 1) R3D_QROW_PAIR(128, 4) R3D_QROW_PAIR(128, 16)
+R3D_QROW_PAIR(256, 1) R3D_QROW_PAIR(256, 4) R3D_QROW_PAIR(256, 8)
+R3D_QROW_PAIR(512, 1) R3D_QROW_PAIR(512, 2) R3D_QROW_PAIR(512, 4) R3D_QROW_PAIR(512, 16)
+#undef R3D_QROW_PAIR
+#undef R3D_QROW_ROW
+
+/* libhalo's ahead rows (halo_rows.cpp's HALO_WIN_AHEAD_ROW, the E4M3 leg dropped): the window
+ * kernels with FWD, a non-causal window over the keys behind only, at h256. The qrow form follows
+ * in the next commit; both read the same launches, q at the tensor's own row pitch. */
+#define R3D_AHEAD_ROW(HD, G, KVN, KVS, C, KVDOC, SH)                                              \
+{ "attn_ahead_h" #HD "_gqa" #G "_" #KVN, "attn_paged_ahead", "attn",                              \
+  "paged attention, non-causal, a window over the keys behind only",                              \
+  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
+  "bf16 query, " KVDOC " kv cache, bf16 out, f32 partials",                                        \
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,                                                                \
+  ROW(C), NOTUNE,                                                                                  \
+  nullptr, nullptr, r3dh_rad_attn_window_ahead_h##HD##_gqa##G##_##KVS,                             \
+  r3dh_rad_attn_window_h##HD##_scratch,                                                             \
+  nullptr, nullptr, SH },
+#define R3D_AHEAD_PAIR(GQ)                                                                         \
+    R3D_AHEAD_ROW(256, GQ, bf16kv, bf16, cWinAheadH256G##GQ##Bf16, "bf16", r3d_shape_attn_paged)  \
+    R3D_AHEAD_ROW(256, GQ, i8kv, i8, cWinAheadH256G##GQ##I8,                                       \
+                  "int8 (an f16 scale of K and of V per token and head)",                          \
+                  r3d_shape_attn_paged_i8)
+R3D_AHEAD_PAIR(1) R3D_AHEAD_PAIR(2) R3D_AHEAD_PAIR(4) R3D_AHEAD_PAIR(8)
+#undef R3D_AHEAD_PAIR
+#undef R3D_AHEAD_ROW
+
+/* ...and the same FWD launches under attn_paged_qrow_ahead, q at its own row pitch. */
+#define R3D_QROW_AHEAD_ROW(HD, G, KVN, KVS, C, KVDOC, SH)                                         \
+{ "attn_qrow_ahead_h" #HD "_gqa" #G "_" #KVN, "attn_paged_qrow_ahead", "attn",                     \
+  "paged attention reading q at its own row pitch, non-causal, a window over the keys behind only", \
+  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
+  "bf16 query (any row pitch), " KVDOC " kv cache, bf16 out, f32 partials",                        \
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,                                                                \
+  ROW(C), NOTUNE,                                                                                  \
+  nullptr, nullptr, r3dh_rad_attn_window_ahead_h##HD##_gqa##G##_##KVS,                             \
+  r3dh_rad_attn_window_h##HD##_scratch,                                                             \
+  nullptr, nullptr, SH },
+#define R3D_QROW_AHEAD_PAIR(GQ)                                                                    \
+    R3D_QROW_AHEAD_ROW(256, GQ, bf16kv, bf16, cWinAheadH256G##GQ##Bf16, "bf16",                    \
+                       r3d_shape_attn_paged)                                                      \
+    R3D_QROW_AHEAD_ROW(256, GQ, i8kv, i8, cWinAheadH256G##GQ##I8,                                  \
+                       "int8 (an f16 scale of K and of V per token and head)",                     \
+                       r3d_shape_attn_paged_i8)
+R3D_QROW_AHEAD_PAIR(1) R3D_QROW_AHEAD_PAIR(2) R3D_QROW_AHEAD_PAIR(4) R3D_QROW_AHEAD_PAIR(8)
+#undef R3D_QROW_AHEAD_PAIR
+#undef R3D_QROW_AHEAD_ROW
+/* The windowed family's rows (worker D's port): the windowed h256 gqa 8 pair (attn_paged only --
+ * the qrow twin is the qrow lattice's), the sink, the rel and the anchor rows. */
+#define R3D_WIN_PAGED_ROW(HD, G, KVN, KVS, C, KVDOC, SH)                                          \
+{ "attn_window_h" #HD "_gqa" #G "_" #KVN, "attn_paged", "attn",                                   \
+  "paged attention, any window, causal or not; split-KV with a merge where tiles are few",        \
+  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
+  "bf16 query, " KVDOC " kv cache, bf16 out, f32 partials",                                        \
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_WINDOW,                                                         \
+  ROW(C), NOTUNE,                                                                                  \
+  nullptr, nullptr, r3dh_rad_attn_window_h##HD##_gqa##G##_##KVS,                                   \
+  r3dh_rad_attn_window_h##HD##_scratch,                                                             \
+  nullptr, nullptr,                                                                                \
+  SH },
+R3D_WIN_PAGED_ROW(256, 8, bf16kv, bf16, cWinH256G8Bf16, "bf16", r3d_shape_attn_paged)
+R3D_WIN_PAGED_ROW(256, 8, i8kv, i8, cWinH256G8I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+#undef R3D_WIN_PAGED_ROW
+
+/* attn_paged_sink: the windowed kernels with the sink folded in (LiLiCorr's drafter, h128 at gqa
+ * 16 to TP 2, gqa 8 at TP 4). */
+#define R3D_WINSINK_ROW(HD, G, KVN, KVS, C, KVDOC)                                                \
+{ "attn_window_sink_h" #HD "_gqa" #G "_" #KVN, "attn_paged_sink", "attn",                         \
+  "paged attention with a sink logit a head, any window, causal or not; split-KV with a merge",   \
+  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
+  "bf16 query, " KVDOC " kv cache, f32 sinks, bf16 out, f32 partials",                            \
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,                                                               \
+  ROW(C), NOTUNE,                                                                                  \
+  nullptr, nullptr, r3dh_rad_attn_window_sink_h##HD##_gqa##G##_##KVS,                             \
+  r3dh_rad_attn_window_h##HD##_scratch,                                                             \
+  nullptr, nullptr,                                                                                \
+  r3d_shape_attn_paged_sink },
+R3D_WINSINK_ROW(64, 8, bf16kv, bf16, cWinH64G8Bf16, "bf16")
+R3D_WINSINK_ROW(64, 8, i8kv, i8, cWinH64G8I8, "int8 (an f16 scale of K and of V per token and head)")
+R3D_WINSINK_ROW(128, 8, bf16kv, bf16, cSinkH128G8Bf16, "bf16")
+R3D_WINSINK_ROW(128, 8, i8kv, i8, cSinkH128G8I8, "int8 (an f16 scale of K and of V per token and head)")
+R3D_WINSINK_ROW(128, 16, bf16kv, bf16, cWinH128G16Bf16, "bf16")
+R3D_WINSINK_ROW(128, 16, i8kv, i8, cWinH128G16I8, "int8 (an f16 scale of K and of V per token and head)")
+#undef R3D_WINSINK_ROW
+
+/* DSpark's shared-anchor mask is intentionally a distinct op/kernel family, not an accepted
+ * `window` variation of attn_paged's per-query visibility. Its base/upper key bounds are tied to
+ * the sequence's first query row. */
+#define R3D_ANCHOR_ROW(HD, G, KVN, KVS, C, KVDOC, SH)                                             \
+{ "attn_anchor_window_h" #HD "_gqa" #G "_" #KVN, "attn_paged_anchor_window", "attn",              \
+  "paged attention with the first query row as the shared sliding-window anchor",                 \
+  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
+  "bf16 query, " KVDOC " kv cache, bf16 out, f32 partials",                                        \
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_WINDOW,                                                         \
+  ROW(C), NOTUNE,                                                                                  \
+  nullptr, nullptr, r3dh_rad_attn_anchor_window_h##HD##_gqa##G##_##KVS,                           \
+  r3dh_rad_attn_window_h##HD##_scratch, nullptr, nullptr, SH },
+#define R3D_ANCHOR_PAIR(HD, GQ)                                                                   \
+    R3D_ANCHOR_ROW(HD, GQ, bf16kv, bf16kv, cAnchorH##HD##G##GQ##Bf16, "bf16", r3d_shape_attn_paged) \
+    R3D_ANCHOR_ROW(HD, GQ, i8kv, i8kv, cAnchorH##HD##G##GQ##I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+R3D_ANCHOR_PAIR(128, 1)
+/* Inkling 2's DSpark drafter (libr4d-only until this port): RowsG gives gqa 3 its 24 rows. */
+R3D_ANCHOR_PAIR(128, 3)
+R3D_ANCHOR_PAIR(256, 1) R3D_ANCHOR_PAIR(256, 2) R3D_ANCHOR_PAIR(256, 4) R3D_ANCHOR_PAIR(256, 8)
+R3D_ANCHOR_PAIR(512, 1) R3D_ANCHOR_PAIR(512, 2) R3D_ANCHOR_PAIR(512, 4) R3D_ANCHOR_PAIR(512, 8)
+#undef R3D_ANCHOR_PAIR
+#undef R3D_ANCHOR_ROW
 
 ROW_DEV_NOTUNE("attn_prefill_h256_gqa6_bf16kv", "attn_paged", "attn",
     D_5,

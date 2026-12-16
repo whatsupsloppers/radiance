@@ -990,6 +990,25 @@ int r3d_shape_attn_paged_i8_tree(const RadParam* p, int n_p, int operand, RadOpd
     R3D_PICK(list);
 }
 
+/* attn_paged_sink (libhalo's windowed kernels with the sink folded in): attn_paged's operands with
+ * the sink logits -- one f32 per query head, which the kernel reads at [kv_head * gqa + g] --
+ * before the output. Operands 0..6 are attn_paged's, at the cache's own row width; 8 is the
+ * output at q's dtype. (libr4d's and libhalo's, as shared, in this file's own helpers.) */
+int r3d_shape_attn_paged_sink(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand < 7) {
+        const uint32_t kv = rad_dtype_parse(gs(p, n_p, "kv_dtype"));
+        return kv == (uint32_t)RAD_I8 ? r3d_shape_attn_paged_i8(p, n_p, operand, out)
+                                      : r3d_shape_attn_paged(p, n_p, operand, out);
+    }
+    if (operand == 8) return r3d_shape_attn_paged(p, n_p, 7, out);
+    const int64_t nh = gi(p, n_p, "n_head", 0);
+    if (nh <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
+        opd((uint32_t)RAD_F32, nh)
+    };
+    R3D_PICK(list);
+}
 /* attn_paged_gate_had_quant (r3d_attn_decode_h256.hip's ghq entries): r3d_shape_attn_paged_i8's
  * eight operands, then the gate and the quantiser's two outputs over the same (token, head) rows. */
 int r3d_shape_attn_paged_ghq_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
