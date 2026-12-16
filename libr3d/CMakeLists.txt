@@ -98,6 +98,9 @@ set(R3D_UNITS
   # Dense causal latent attention over a paged [latent | rope] cache: a wave a (row, head), the
   # score one wave sum, split history with an f32 partial merge, the optional head gate.
   "r3d_mla_attn_paged|"
+  # Absorbed MLA over the shared latent cache (libr4d's vectorised wave kernel): the wave, matrix
+  # and rows forms over a bf16 or an E4M3 cache.
+  "r3d_mla|"
   # The sampler's spine: the row's top-R in one scan, and the stages that turn the candidate plane
   # the top-R produces into one token -- argmax, temp, top-k, the draw, and the four narrowings.
   # Activation quantisation: per-(row, group) symmetric E4M3 and int8, the gated form that

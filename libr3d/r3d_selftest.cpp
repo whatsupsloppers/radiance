@@ -46,22 +46,27 @@
 
 #include <dlfcn.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cstdarg>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <csetjmp>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <future>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
+#include <functional>
 
 #ifdef RAD_HAVE_HIP
 #include <hip/hip_runtime.h>
@@ -139,6 +144,13 @@ static void fail(const char* fmt, ...) {
 }
 static void skip(const char* fmt, ...) {
     va_list ap; va_start(ap, fmt); say("skip", fmt, ap); va_end(ap); ++g_skip;
+}
+/* The value-check sections' stage trace: one short line before each external call (library
+ * load, oracle fold, device launch, sync), so a hang in a device run pinpoints the stage --
+ * stdout is unbuffered (main's setvbuf), making the last line printed the last thing that
+ * worked. The row loop does not use it: 352 rows would drown it. */
+static void vtrace(const char* fmt, ...) {
+    va_list ap; va_start(ap, fmt); say("...", fmt, ap); va_end(ap);
 }
 
 static const RadOpSchema* find_schema(const char* op) {
@@ -666,6 +678,23 @@ static void check_shapes() {
                   PI("causal", 1), PI("window", 2048), PS("q_dtype", "bf16"),
                   PS("kv_dtype", "i8"), PI("n_head", 16), PI("max_seqs", 1),
                   PI("max_ctx", 132096) } },
+        /* The DFlash2 drafter's band: head_dim 128, gqa 8, window 2048 over the int8 cache
+         * (rows attn_prefill_h128_gqa8w_i8 / attn_decode_h128_gqa8w_i8). */
+        { "attn_paged", { PI("q_len", 8), PI("head_dim", 128), PI("gqa", 8), PI("block_size", 16),
+                          PI("causal", 1), PI("window", 2048), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "i8"), PI("n_head", 16), PI("ctx", 4096),
+                          PI("max_ctx", 4096), PI("max_seqs", 4) } },
+        /* The h128 i8 lattice's other ratios: gqa 1 (Unlimited-OCR's MHA decoder, window 0) and
+         * gqa 2 windowed (Qwen3-ASR's decoder family); the gqa 4 windowed band is the geometry
+         * above the int8 one. */
+        { "attn_paged", { PI("q_len", 1), PI("head_dim", 128), PI("gqa", 1), PI("block_size", 16),
+                          PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "i8"), PI("n_head", 10), PI("max_seqs", 4),
+                          PI("max_ctx", 4096) } },
+        { "attn_paged", { PI("q_len", 5), PI("head_dim", 128), PI("gqa", 2), PI("block_size", 16),
+                          PI("causal", 0), PI("window", 2048), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "i8"), PI("n_head", 16), PI("max_seqs", 8),
+                          PI("max_ctx", 262144) } },
         { "row_topk", { PI("M", 1792), PI("N", 130560), PI("R", 16), PS("dtype", "bf16") } },
         { "sample_argmax", { PI("M", 2048), PI("n_vocab", 130560) } },
         { "sample_temp", { PI("M", 2048), PI("n_vocab", 130560) } },
@@ -694,6 +723,26 @@ static void check_shapes() {
         { "dflash_tree", { PI("M", 256), PI("steps", 7), PI("top_k", 16), PI("rank", 256),
                            PI("n_vocab", 130560), PI("anchor_stride", 7), PI("nodes", 7),
                            PF("temp", 1.0), PS("dtype", "bf16") } },
+        /* mla_attn's three forms over the shared latent cache: the wave band, and the E4M3 cache
+         * at the same band. The matrix and rows rows share this description (their bands narrow
+         * `heads`, which the engine's constraint check does, not the description). */
+        { "mla_attn", { PI("M", 8), PI("latent_dim", 512), PI("heads", 8), PI("blocks", 16),
+                        PI("block_size", 4), PF("scale", 0.0625), PS("dtype", "bf16") } },
+        { "mla_attn", { PI("M", 8), PI("latent_dim", 512), PI("heads", 8), PI("blocks", 16),
+                        PI("block_size", 4), PF("scale", 0.0625), PS("dtype", "bf16"),
+                        PS("kv_dtype", "fp8_e4m3") } },
+        /* The decompressed chain's expand, gate and pack rows (worker H's port): the block's rows
+         * at a small head count and page size, the gate at the widest input, the pack at the same
+         * band, and the dense expand at one sequence. */
+        { "mla_expand_paged", { PI("M", 8), PI("latent_dim", 512), PI("rope_dim", 64),
+                                PI("heads", 8), PI("block_size", 16), PI("n_seq", 1),
+                                PI("slots", 1), PS("dtype", "bf16") } },
+        { "mla_gate_slice", { PI("M", 8), PI("heads", 8), PI("in_dim", 512),
+                              PS("dtype", "bf16") } },
+        { "mla_q_pack", { PI("M", 8), PI("heads", 8), PS("dtype", "bf16") } },
+        { "mla_expand_rows", { PI("M", 8), PI("latent_dim", 512), PI("rope_dim", 64),
+                               PI("heads", 8), PI("block_size", 16), PI("n_seq", 1),
+                               PI("slots", 1), PS("dtype", "bf16") } },
     };
 #undef PI
 #undef PF
@@ -2000,6 +2049,86 @@ static int build_expert_scale(Case& c, const RadOpSchema* s) {
     return 0;
 }
 
+/* mla_expand_paged's row-loop case: the op reads its offset operand on the HOST (the engine
+ * issues it as `praw(&block_arg)`), so the generic pass -- which hipMallocs every operand --
+ * would hand the launcher a device pointer to dereference at home. This builds the case by hand:
+ * one sequence, one slot, a block of rows starting at an offset, one dead row past the sequence's
+ * live rows, pitched tensors and poisoned guards, and the offset/rows pair in host memory. The
+ * launch below proves the row runs; check_mla_expand_paged carries the value checks against the
+ * host fold, libref having no row for this op. */
+static int build_mla_expand_paged(Case& c, const RadOpSchema* s) {
+    if (s->n_operands != 7) {
+        fail("mla_expand_paged: the schema has %d operands, not 7", s->n_operands);
+        return 1;
+    }
+    const long long heads = 8, bs = 16, Mband = 8, rows = 5, offset = 2, seqused = 6;
+    const long long D = 512, RD = 64, W = 576;
+    const long long blocks = (offset + rows + bs - 1) / bs, pages = blocks + 2;
+    const long long slots = 1, pps = (rows + bs - 1) / bs, P = slots * pps;
+    const long long krow = W + 5, kpage = bs * krow + 11, wrow = D + 7, orr = 512 + 7,
+                    ohs = bs * orr + 11, ospg = heads * ohs + 13;
+    c.n_p = 0;
+    const RadParam pp[] = { { "M", RAD_P_INT, Mband, 0, nullptr, 0.0 },
+                            { "heads", RAD_P_INT, heads, 0, nullptr, 0.0 },
+                            { "latent_dim", RAD_P_INT, D, 0, nullptr, 0.0 },
+                            { "rope_dim", RAD_P_INT, RD, 0, nullptr, 0.0 },
+                            { "block_size", RAD_P_INT, bs, 0, nullptr, 0.0 },
+                            { "offset", RAD_P_INT, offset, 0, nullptr, 0.0 },
+                            { "n_seq", RAD_P_INT, slots, 0, nullptr, 0.0 },
+                            { "slots", RAD_P_INT, slots, 0, nullptr, 0.0 },
+                            { "dtype", RAD_P_STR, 0, 0, (const char*)"bf16", 0.0 } };
+    for (const RadParam& q : pp) c.p[c.n_p++] = q;
+
+    uint32_t st = 0x5EED1235u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u;
+                       return (float)((int)(st >> 8) % 2001 - 1000) / 8000.0f; };
+    std::vector<uint16_t> kv((size_t)pages * kpage), w((size_t)heads * 256 * wrow);
+    for (auto& x : kv) x = f32_to_bf16(rnd());
+    for (auto& x : w)  x = f32_to_bf16(rnd());
+    std::vector<int32_t> table(blocks), su = { (int32_t)seqused };
+    for (long long b = 0; b < blocks; ++b) table[b] = (int32_t)((b + 1) % pages);
+    std::vector<uint16_t> out((size_t)P * ospg, 0);
+    std::vector<int32_t> eo(1, 0);
+    /* The praw pair outlives the builder: the launch reads it after this function returns. */
+    static int32_t off_h[2];
+    off_h[0] = (int32_t)offset; off_h[1] = (int32_t)rows;
+
+    struct { uint32_t dt; long long nel; long long rank; long long sh[4]; long long str[4]; } qd[6] = {
+        { RAD_BF16, pages * kpage, 4, { pages, 1, bs, W },    { kpage, kpage, krow, 1 } },
+        { RAD_I32,  blocks,        2, { 1, blocks },          { blocks, 1, 0, 0 } },
+        { RAD_I32,  1,             1, { 1 },                  { 1, 0, 0, 0 } },
+        { RAD_BF16, heads * 256 * wrow, 2, { heads * 256, D }, { wrow, 1, 0, 0 } },
+        { RAD_BF16, P * ospg,      4, { P, heads, bs, 512 },  { ospg, ohs, orr, 1 } },
+        { RAD_I32,  1,             1, { 1 },                  { 1, 0, 0, 0 } },
+    };
+    const void* src[6] = { kv.data(), table.data(), su.data(), w.data(), out.data(), eo.data() };
+    /* Schema order (kRadSo_277): kv, block_table, seqused, kv_b, out, offset, extent. qd[5] is
+     * the extent, which the schema puts at operand 6; the offset (operand 5) is the host praw
+     * pair, built after the loop. */
+    const int slot[6] = { 0, 1, 2, 3, 4, 6 };
+    for (int o = 0; o < 6; ++o) {
+        const size_t bytes = (size_t)qd[o].nel * dt_bytes(qd[o].dt);
+        void* d = nullptr;
+        if (hipMalloc(&d, bytes + 256) != hipSuccess) {
+            fail("mla_expand_paged: hipMalloc(%zu) failed", bytes + 256);
+            return 1;
+        }
+        c.dev.push_back(d);
+        char* base = (char*)d + 128;
+        std::memset(base, 0xa5, (size_t)qd[o].nel * dt_bytes(qd[o].dt));
+        std::memcpy(base, src[o], (size_t)qd[o].nel * dt_bytes(qd[o].dt));
+        RadTensor& t = c.t[slot[o]];
+        t = RadTensor{};
+        t.data = base; t.dtype = qd[o].dt; t.rank = (uint32_t)qd[o].rank;
+        for (long long r = 0; r < qd[o].rank; ++r) { t.shape[r] = qd[o].sh[r]; t.stride[r] = qd[o].str[r]; }
+    }
+    /* The offset operand: the host praw pair, exactly as the engine issues it. The launcher
+     * reads it on the host, so it is never a device allocation. */
+    c.t[5] = RadTensor{};
+    c.t[5].data = off_h; c.t[5].dtype = RAD_I32; c.t[5].rank = 1;
+    c.t[5].shape[0] = 2; c.t[5].stride[0] = 1;
+    return 0;
+}
 /* iota: one output plane, its length the row's M. The check below proves the values. */
 static int build_iota(Case& c, const RadOpSchema* s) {
     const long long M = 1000;
@@ -2907,7 +3036,14 @@ static int run_row(int i) {
         skip("canonical operands require trellis relayout; covered by r3d_iqr_device_test_card and r3dh_iqr_layout_test");
         return 0;
     }
-    const int hand = k->opd_shape && 0 != std::strcmp(k->name, "dflash_conv_t2_g16_bf16") ? 0
+    /* The rows whose operand content the generic pass cannot draw are built by hand: the
+     * dflash conv's packed taps, the mla_expand_paged host praw (its launcher reads the offset
+     * operand on the host), the DSA token score's embedded f32 cache scales and all-live window
+     * geometry, and the sparse MLA's i8 cache with its embedded f16 half scales. */
+    const int hand = k->opd_shape && 0 != std::strcmp(k->name, "dflash_conv_t2_g16_bf16")
+                  && 0 != std::strcmp(k->name, "mla_expand_paged_bf16")
+                  && 0 != std::strcmp(k->name, "dsa_token_score_fp8")
+                  && 0 != std::strcmp(k->name, "mla_attn_sparse_i8") ? 0
         : (0 == std::strcmp(k->name, "gemm_nt_q_w2a8_m16")) ? 1
         : (0 == std::strcmp(k->name, "gemm_nt_q_w4a16asym_m64")) ? 3
         : (0 == std::strcmp(k->name, "gemm_nt_q_w5a16_m64")) ? 4
@@ -2940,7 +3076,14 @@ static int run_row(int i) {
         : (0 == std::strcmp(k->name, "iota")) ? 27
         : (0 == std::strcmp(k->name, "moe_gemm_w4nl")) ? 28
         : (0 == std::strcmp(k->name, "dflash_conv_t2_g16_bf16")) ? 29
-        : (0 == std::strcmp(k->name, "gemm_nt_q_w2a8_halo")) ? 30 : 2;
+        : (0 == std::strcmp(k->name, "gemm_nt_q_w2a8_halo")) ? 30
+        : (0 == std::strcmp(k->name, "mla_expand_paged_bf16")) ? 31
+        : (0 == std::strcmp(k->name, "dsa_token_score_fp8")) ? 32
+        : (0 == std::strcmp(k->name, "mla_attn_sparse_i8")) ? 33
+        : (0 == std::strcmp(k->name, "moe_scatter_inv_i32")) ? 34
+        : (0 == std::strcmp(k->name, "moe_gather_inv_bf16")) ? 35
+        : (0 == std::strcmp(k->name, "gemm_bf16_nt_multi")) ? 36
+        : 2;
     if (hand == 2) { skip("no operand description, so no buffers to build"); return 0; }
     const RadOpSchema* s = find_schema(k->op);
     if (!s) { fail("no schema for '%s'", k->op); return 1; }
@@ -2979,6 +3122,7 @@ static int run_row(int i) {
                         : hand == 28 ? build_moe_gemm_w4nl(c, s)
                         : hand == 29 ? build_dflash_conv(c, s)
                         : hand == 30 ? build_w2a8_halo(c, s)
+                        : hand == 31 ? build_mla_expand_paged(c, s)
                         : build_gdn_chunk_scan(c, s);
         if (rc) return 1;
         /* A hand builder sets its own parameter list (the model's band, or a form the row
@@ -9557,6 +9701,473 @@ static void ar_rank_worker(ArRank* t) {
 }
 #endif
 
+/* mla_attn's six rows against libref's oracle (ref_mla_attn), both sides in value space: the
+ * oracle runs on host memory over the same bytes the device rows read, and the comparison is
+ * r4d's -- |actual - want| <= 1e-5 + 0.008 * |want|, the accumulation order differing from the
+ * oracle's by a few ulps of the exact bf16 products. The matrix and rows rows refuse head counts
+ * outside their bands with RAD_E_UNSUPPORTED and no launch, as libr4d does. */
+static void check_mla_attn_numerics() {
+    std::printf("== mla_attn, by value against the reference\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the MLA attention is not run");
+#else
+#define MLA_PI(k, v) { (k), RAD_P_INT, (long long)(v), 0, nullptr, 0.0 }
+#define MLA_PF(k, v) { (k), RAD_P_F64, 0, 0, nullptr, (double)(v) }
+#define MLA_PS(k, v) { (k), RAD_P_STR, 0, 0, (v), 0.0 }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    vtrace("loading libref.so: %s", path.c_str());
+    void* ref = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!ref) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    /* Identify the library actually loaded. A stale libref.so on the run machine would explain
+     * a shape hook that misbehaves there but not in a fresh build of this tree: size and mtime
+     * pin the identity. */
+    {
+        struct stat sb{};
+        if (stat(path.c_str(), &sb) == 0)
+            vtrace("libref.so identity: %zu bytes, mtime %lld (epoch seconds)", (size_t)sb.st_size,
+                   (long long)sb.st_mtime);
+    }
+    auto rcount = (int (*)())dlsym(ref, "rad_kernel_count");
+    auto rat    = (const RadKernelInfo* (*)(int))dlsym(ref, "rad_kernel_at");
+    const RadKernelInfo* oracle = nullptr;
+    if (rcount && rat)
+        for (int i = 0; i < rcount() && !oracle; ++i)
+            if (rat(i) && rat(i)->op && !std::strcmp(rat(i)->op, "mla_attn")) oracle = rat(i);
+    if (!oracle) { fail("libref declares no mla_attn row"); dlclose(ref); return; }
+    vtrace("oracle row: name=%s op=%s", oracle->name ? oracle->name : "?",
+           oracle->op ? oracle->op : "?");
+
+    struct RowCase { const char* name; long long heads; bool fp8; };
+    const RowCase cases[] = {
+        { "mla_attn_bf16",          5,  false },
+        { "mla_attn_matrix_bf16",   16, false },
+        { "mla_attn_rows_bf16",     64, false },
+        { "mla_attn_fp8kv",         5,  true  },
+        { "mla_attn_matrix_fp8kv",  16, true  },
+        { "mla_attn_rows_fp8kv",    64, true  },
+    };
+    const long long M = 8, blocks = 16, bs = 4, D = 512;
+    const long long pages = std::max(2ll, blocks * M);
+    for (const RowCase& rc : cases) {
+        const RadKernelInfo* row = nullptr;
+        for (int i = 0; i < rows() && !row; ++i)
+            if (row_at(i) && row_at(i)->name && !std::strcmp(row_at(i)->name, rc.name)) row = row_at(i);
+        if (!row) { fail("%s: row absent", rc.name); continue; }
+        std::vector<RadParam> ps = { MLA_PI("M", M), MLA_PI("latent_dim", D), MLA_PI("heads", rc.heads),
+                                     MLA_PI("blocks", blocks), MLA_PI("block_size", bs),
+                                     MLA_PF("scale", 0.0625), MLA_PS("dtype", "bf16") };
+        if (rc.fp8) ps.push_back(RadParam MLA_PS("kv_dtype", "fp8_e4m3"));
+
+        /* The oracle's description sizes the operands; the fills are the same bytes on both sides. */
+        std::vector<RadTensor> host(5), dev(5);
+        std::vector<std::vector<uint8_t>> bytes(5);
+        std::vector<void*> allocs(5, nullptr);
+        bool shaped = true;
+        vtrace("%s: shaping operands", rc.name);
+        for (int o = 0; o < 5 && shaped; ++o) {
+            RadOpdDesc d{};
+            /* The pointer and the arguments, before the call: if this hangs on the run
+             * machine, the trace above says exactly what was called and with what. dladdr
+             * turns the pointer into an offset in libref.so, comparable against nm's
+             * 0x1ba270 for ref_mla_attn_shape without knowing the load base. */
+            Dl_info di{};
+            const void* fn = (const void*)oracle->opd_shape;
+            if (dladdr(fn, &di))
+                vtrace("%s: opd %d: calling the shape hook: row '%s', opd_shape=%p, "
+                       "libref base=%p, offset=0x%lx (expect 0x1ba270), n_p=%d",
+                       rc.name, o, oracle->name ? oracle->name : "?", fn, (void*)di.dli_fbase,
+                       (unsigned long)((const char*)fn - (const char*)di.dli_fbase),
+                       (int)ps.size());
+            else
+                vtrace("%s: opd %d: calling the shape hook: row '%s', opd_shape=%p "
+                       "(dladdr failed), n_p=%d",
+                       rc.name, o, oracle->name ? oracle->name : "?", fn, (int)ps.size());
+            for (size_t q = 0; q < ps.size(); ++q) {
+                const RadParam& fp = ps[q];
+                if (fp.kind == RAD_P_INT)
+                    vtrace("  ps[%zu]: %s = %lld (INT)", q, fp.key ? fp.key : "?", fp.ival);
+                else if (fp.kind == RAD_P_STR)
+                    vtrace("  ps[%zu]: %s = %s (STR)", q, fp.key ? fp.key : "?",
+                           fp.sval ? fp.sval : "(null)");
+                else if (fp.kind == RAD_P_F64)
+                    vtrace("  ps[%zu]: %s = %.9g (F64)", q, fp.key ? fp.key : "?", fp.dval);
+                else
+                    vtrace("  ps[%zu]: %s kind=%d ival=%lld ihi=%lld (RANGE/other)", q,
+                           fp.key ? fp.key : "?", fp.kind, fp.ival, fp.ihi);
+            }
+            /* The watchdog: the hook returns in microseconds or this is the hang. Run it on
+             * a thread and give up after 30s -- abort with the trace above already printed,
+             * so no device run can hang forever. */
+            auto fut = std::async(std::launch::async, [&]() {
+                return oracle->opd_shape(ps.data(), (int)ps.size(), o, &d);
+            });
+            if (fut.wait_for(std::chrono::seconds(30)) == std::future_status::timeout) {
+                fail("%s: the shape hook for operand %d did not return within 30s -- aborting",
+                     rc.name, o);
+                std::fflush(stdout);
+                std::abort();
+            }
+            shaped = fut.get() == RAD_OK && !(d.flags & RAD_OPD_F_ABSENT);
+            if (!shaped) break;
+            RadTensor t{};
+            t.dtype = d.dtype; t.rank = d.rank;
+            for (uint32_t r = 0; r < d.rank; ++r) { t.shape[r] = d.shape[r]; t.stride[r] = 1; }
+            long long acc = 1;
+            for (int r = (int)t.rank - 1; r >= 0; --r) { t.stride[r] = acc; acc *= t.shape[r]; }
+            long long nel = 1;
+            for (uint32_t r = 0; r < t.rank; ++r) nel *= t.shape[r];
+            const size_t nb = (size_t)nel * dt_bytes(t.dtype);
+            vtrace("%s: opd %d: dtype=%u rank=%u nel=%lld nb=%zu", rc.name, o, (unsigned)d.dtype,
+                   (unsigned)d.rank, nel, nb);
+            /* A descriptor this absurd means the shape hook computed something we did not
+             * intend; refuse the case instead of filling and folding gigabytes. The real
+             * operands here are under a megabyte. */
+            if (nb > ((size_t)256 << 20)) {
+                fail("%s: operand %d described absurdly (%zu bytes); refusing the case",
+                     rc.name, o, nb);
+                shaped = false;
+                break;
+            }
+            bytes[o].assign(nb + 256, 0xa5);
+            t.data = bytes[o].data() + 128;
+            uint32_t s = 0x9E3779B9u + (uint32_t)o * 7919u;
+            vtrace("%s: filling opd %d: %lld elements", rc.name, o, nel);
+            for (long long e = 0; e < nel; ++e) {
+                double v = 0.0;
+                for (int k = 0; k < 4; ++k) v += (double)xorshift(s) / 4294967296.0;
+                v = v / 4.0 * 2.0 - 1.0;
+                if (t.dtype == RAD_BF16)
+                    ((uint16_t*)t.data)[e] = f32_to_bf16((float)(o == 0 ? v * 0.25 : v));
+                else if (t.dtype == RAD_F8E4M3)
+                    ((uint8_t*)t.data)[e] = f32_to_e4m3((float)(v * v * v * 8.0));
+                else if (t.dtype == RAD_I32) {
+                    /* The page table indexes the cache; the length indexes the capacity. */
+                    const long long mx = (o == 2) ? pages : (o == 3 ? blocks * bs : 1);
+                    ((int32_t*)t.data)[e] = (int32_t)(xorshift(s) % (uint32_t)mx);
+                }
+            }
+            host[o] = t;
+            vtrace("%s: hipMalloc+hipMemcpy opd %d: %zu bytes", rc.name, o, bytes[o].size());
+            if (hipMalloc(&allocs[o], bytes[o].size()) != hipSuccess ||
+                hipMemcpy(allocs[o], bytes[o].data(), bytes[o].size(), hipMemcpyHostToDevice) !=
+                    hipSuccess) {
+                fail("%s: device setup failed", rc.name); shaped = false; break;
+            }
+            t.data = (char*)allocs[o] + 128;
+            dev[o] = t;
+        }
+        if (!shaped) { for (void* p : allocs) if (p) hipFree(p); continue; }
+
+        /* The oracle over the host bytes. */
+        RadArgs oa{};
+        oa.t = host.data(); oa.n_t = 5; oa.p = ps.data(); oa.n_p = (int)ps.size();
+        vtrace("%s: oracle fold on host", rc.name);
+        const int orc = oracle->launch(&oa, nullptr);
+        if (orc != RAD_OK) fail("%s: host oracle refused (%d)", rc.name, orc);
+
+        /* The row over the device bytes, scratch and all. */
+        const int64_t need = row->scratch ? row->scratch(&oa) : 0;
+        void* scratch = nullptr;
+        if (need > 0 && hipMalloc(&scratch, (size_t)need) != hipSuccess) scratch = nullptr;
+        RadArgs ra{};
+        ra.t = dev.data(); ra.n_t = 5; ra.p = ps.data(); ra.n_p = (int)ps.size();
+        ra.scratch = scratch; ra.scratch_bytes = need;
+        vtrace("%s: row launch", rc.name);
+        const int grc = row->launch(&ra, nullptr);
+        vtrace("%s: device sync", rc.name);
+        const hipError_t he = hipDeviceSynchronize();
+        bool matches = orc == RAD_OK && grc == RAD_OK && he == hipSuccess;
+        double max_error = 0;
+        if (matches) {
+            std::vector<uint8_t> got((size_t)host[4].shape[0] * host[4].stride[0] *
+                                     dt_bytes(RAD_BF16) + 256);
+            if (hipMemcpy(got.data(), allocs[4], got.size(), hipMemcpyDeviceToHost) != hipSuccess)
+                matches = false;
+            const uint16_t* gout = (const uint16_t*)(got.data() + 128);
+            const uint16_t* want = (const uint16_t*)host[4].data;
+            for (long long r = 0; r < host[4].shape[0] && matches; ++r)
+                for (long long h = 0; h < host[4].shape[1]; ++h)
+                    for (long long dd = 0; dd < D; ++dd) {
+                        const long off = r * host[4].stride[0] + h * host[4].stride[1] + dd;
+                        const float w = bf16_to_f32(want[off]), a = bf16_to_f32(gout[off]);
+                        const double err = std::fabs((double)a - (double)w);
+                        max_error = std::max(max_error, err);
+                        matches = matches && std::isfinite(a) &&
+                                  err <= 1e-5 + 0.008 * std::fabs((double)w);
+                    }
+        }
+        if (matches)
+            ok(fmt("%s: M=%lld heads=%lld blocks=%lld %s cache, max error %.8g", rc.name,
+                   (long long)M, (long long)rc.heads, (long long)blocks,
+                   rc.fp8 ? "E4M3" : "bf16", max_error)
+                   .c_str());
+        else
+            fail("%s: M=%lld heads=%lld blocks=%lld %s cache: oracle %d, launch %d, sync %d, "
+                 "max error %.8g",
+                 rc.name, (long long)M, (long long)rc.heads, (long long)blocks,
+                 rc.fp8 ? "E4M3" : "bf16", orc, grc, (int)he, max_error);
+
+        /* The head bands' refusals, as libr4d's launchers answer them. */
+        const bool matrix_row = !std::strcmp(rc.name, "mla_attn_matrix_bf16") ||
+                                !std::strcmp(rc.name, "mla_attn_matrix_fp8kv");
+        const bool rows_row = !std::strcmp(rc.name, "mla_attn_rows_bf16") ||
+                              !std::strcmp(rc.name, "mla_attn_rows_fp8kv");
+        if (matrix_row || rows_row) {
+            const long long bad_heads = matrix_row ? 5 : 16;
+            std::vector<RadParam> bp = { MLA_PI("M", M), MLA_PI("latent_dim", D),
+                                         MLA_PI("heads", bad_heads), MLA_PI("blocks", blocks),
+                                         MLA_PI("block_size", bs), MLA_PF("scale", 0.0625),
+                                         MLA_PS("dtype", "bf16") };
+            if (rc.fp8) bp.push_back(RadParam MLA_PS("kv_dtype", "fp8_e4m3"));
+            /* The band refusal can only fire on geometrically consistent arguments: r4d (and
+             * this port, faithfully) validates the geometry first, so operands shaped for the
+             * positive case's head count answer RAD_E_SHAPE before HEAD_MOD is ever reached.
+             * Re-shape q and o to bad_heads -- contiguous, backed by throwaway host buffers
+             * the refusal never reads -- and keep kv/bt/len from the positive case; their
+             * shapes are head-count independent. */
+            std::vector<uint16_t> badq((size_t)M * bad_heads * D, 0),
+                bado((size_t)M * bad_heads * D, 0);
+            RadTensor bn[5];
+            for (int i = 0; i < 5; ++i) bn[i] = host[i];
+            bn[0].shape[0] = M; bn[0].shape[1] = bad_heads; bn[0].shape[2] = D;
+            bn[0].stride[0] = bad_heads * D; bn[0].stride[1] = D; bn[0].stride[2] = 1;
+            bn[0].data = badq.data();
+            bn[4].shape[0] = M; bn[4].shape[1] = bad_heads; bn[4].shape[2] = D;
+            bn[4].stride[0] = bad_heads * D; bn[4].stride[1] = D; bn[4].stride[2] = 1;
+            bn[4].data = bado.data();
+            RadArgs ba{};
+            ba.t = bn; ba.n_t = 5; ba.p = bp.data(); ba.n_p = (int)bp.size();
+            const int brc = row->launch(&ba, nullptr);
+            if (brc == RAD_E_UNSUPPORTED)
+                ok(fmt("%s refuses heads=%lld (outside its band) with RAD_E_UNSUPPORTED, no launch",
+                       rc.name, bad_heads)
+                       .c_str());
+            else
+                fail("%s: heads=%lld answered %d, expected RAD_E_UNSUPPORTED", rc.name, bad_heads,
+                     brc);
+        }
+        for (void* p : allocs) if (p) hipFree(p);
+        if (scratch) hipFree(scratch);
+    }
+#undef MLA_PI
+#undef MLA_PF
+#undef MLA_PS
+    dlclose(ref);
+#endif
+}
+
+/* mla_expand_paged against its host algebra: the block's latent cache rows through the page
+ * table, expanded by kv_b into the scratch's page-first slot [pages, heads, bs, 512], one slot
+ * per sequence, the slot's row i at slot page i / bs, row i % bs. K_nope and V are F32 GEMMs
+ * over the 512-wide latent, and the wave's xor-sum adds in another order than the host's f64
+ * fold, so they are checked in the family bound; the rope copy and the two pads, and every row
+ * the table or the sequence length does not keep live, are bit for bit (a partial block must
+ * leave no stale bytes in a reused page). Pitched rows, poisoned margins, one case carries an
+ * offset into the block, one table entry is a dead page. libref (stock 2.3.0) has no row for
+ * this op, so the reference is the host fold, as in the emu gate. (libr4d's mla_expand_case.) */
+static void check_mla_expand_paged() {
+    std::printf("== mla_expand_paged, by value against the host fold\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the expand is not run");
+#else
+#define EP_PI(k, v) { (k), RAD_P_INT, (long long)(v), 0, nullptr, 0.0 }
+#define EP_PS(k, v) { (k), RAD_P_STR, 0, 0, (v), 0.0 }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    const RadKernelInfo* row = nullptr;
+    for (int i = 0; i < rows() && !row; ++i)
+        if (row_at(i) && row_at(i)->name && !std::strcmp(row_at(i)->name, "mla_expand_paged_bf16"))
+            row = row_at(i);
+    if (!row) { fail("mla_expand_paged_bf16: row absent"); return; }
+
+    const long long D = 512, RD = 64, W = 576;
+    struct CaseIn { long long heads, bs, Mband, rows, offset, seqused, dead; };
+    const CaseIn ins[] = {
+        { 8, 16,  8,  5, 2,  6, -1 },   /* an offset into the block, one dead row past seqused */
+        { 8, 16, 24, 20, 0, 18,  0 },   /* a dead first block, then a partially live second */
+    };
+    for (const CaseIn& ci : ins) {
+        const long long heads = ci.heads, bs = ci.bs, Mband = ci.Mband, rows = ci.rows,
+                        offset = ci.offset, seqused = ci.seqused;
+        const long long blocks = (offset + rows + bs - 1) / bs, pages = blocks + 2;
+        /* One sequence, one slot: pps = ceil(rows / bs) scratch pages at the slot's front. */
+        const long long slots = 1, pps = (rows + bs - 1) / bs, P = slots * pps;
+        /* Page first: a head's rows run to (bs - 1) * orr + 511, so the page stride must span the
+         * head stride, not only the head's last row, or the heads overlap in the slot. */
+        const long long krow = W + 5, kpage = bs * krow + 11, wrow = D + 7, orr = 512 + 7,
+                        ohs = bs * orr + 11, ospg = heads * ohs + 13;
+        std::vector<int32_t> table(blocks);
+        for (long long b = 0; b < blocks; ++b) table[b] = (int32_t)((b + 1) % pages);
+        if (ci.dead >= 0 && ci.dead < blocks) table[ci.dead] = -1;
+        std::vector<std::vector<uint8_t>> buf(6);
+        std::vector<void*> dev(6, nullptr);
+        const size_t need[6] = { (size_t)pages * kpage * 2, (size_t)blocks * 4, 4,
+                                 (size_t)heads * 256 * wrow * 2, (size_t)P * ospg * 2, 4 };
+        bool allocated = true;
+        for (int i = 0; i < 6; ++i) {
+            buf[i].assign(need[i] + 256, 0xa5);
+            if (hipMalloc(&dev[i], need[i] + 256) != hipSuccess) { allocated = false; break; }
+        }
+        if (!allocated) { fail("mla_expand_paged: allocation failed"); for (void* p : dev) if (p) hipFree(p); continue; }
+        auto fill = [&](int i, uint32_t seed, size_t n) {
+            uint16_t* p = (uint16_t*)(buf[i].data() + 128);
+            for (size_t k = 0; k < n; ++k) {
+                seed = seed * 1664525u + 1013904223u;
+                const int v = (int)((seed >> 8) % 2001u) - 1000;
+                p[k] = f32_to_bf16(v / 8000.0f);
+            }
+        };
+        fill(0, 11u, (size_t)pages * kpage);
+        for (long long b = 0; b < blocks; ++b) ((int32_t*)(buf[1].data() + 128))[b] = table[b];
+        ((int32_t*)(buf[2].data() + 128))[0] = (int32_t)seqused;
+        fill(3, 23u, (size_t)heads * 256 * wrow);
+        for (int i = 0; i < 6; ++i)
+            hipMemcpy(dev[i], buf[i].data(), buf[i].size(), hipMemcpyHostToDevice);
+        auto T = [](void* d, uint32_t dt, std::initializer_list<long long> sh,
+                    std::initializer_list<long long> st) {
+            RadTensor t{};
+            t.data = d; t.dtype = dt; t.rank = (uint32_t)sh.size();
+            long long a[4] = {}, s[4] = {};
+            int i = 0;
+            for (long long v : sh) a[i++] = v;
+            i = 0;
+            for (long long v : st) s[i++] = v;
+            for (uint32_t r = 0; r < t.rank; ++r) { t.shape[r] = a[r]; t.stride[r] = s[r]; }
+            return t;
+        };
+        RadTensor kv = T((char*)dev[0] + 128, RAD_BF16, { pages, 1, bs, W }, { kpage, bs * W, krow, 1 });
+        RadTensor bt = T((char*)dev[1] + 128, RAD_I32, { 1, blocks }, { blocks, 1 });
+        RadTensor su = T((char*)dev[2] + 128, RAD_I32, { 1 }, { 1 });
+        RadTensor w  = T((char*)dev[3] + 128, RAD_BF16, { heads * 256, D }, { wrow, 1 });
+        RadTensor o  = T((char*)dev[4] + 128, RAD_BF16, { P, heads, bs, 512 }, { ospg, ohs, orr, 1 });
+        /* The op reads the offset and the rows on the host, as the arch's `praw(&block_arg)`
+         * issues it; the operand's data is a host pointer, not a device buffer. */
+        int32_t off_h[2] = { (int32_t)offset, (int32_t)rows };
+        RadTensor off = T(off_h, RAD_I32, { 2 }, { 1 });
+        RadTensor eo = T((char*)dev[5] + 128, RAD_I32, { 1 }, { 1 });
+        std::vector<RadTensor> ts = { kv, bt, su, w, o, off, eo };
+        std::vector<RadParam> ps = { EP_PI("M", Mband), EP_PI("heads", heads), EP_PI("latent_dim", D),
+                                     EP_PI("rope_dim", RD), EP_PI("block_size", bs),
+                                     EP_PI("offset", offset), EP_PI("n_seq", slots),
+                                     EP_PI("slots", slots), EP_PS("dtype", "bf16") };
+        const uint16_t* kb = (const uint16_t*)(buf[0].data() + 128);
+        const uint16_t* wb = (const uint16_t*)(buf[3].data() + 128);
+        vtrace("mla_expand_paged: host fold (heads=%lld rows=%lld offset=%lld)", heads, rows,
+               offset);
+        std::vector<uint16_t> ref((size_t)P * heads * bs * 512, 0);
+        long long zero_rows = 0;
+        for (long long h = 0; h < heads; ++h)
+            for (long long i = 0; i < rows; ++i) {
+                const long long srow = offset + i;
+                const int32_t page = table[srow / bs];
+                const bool alive = srow < seqused && page >= 0 && page < pages;
+                if (!alive) ++zero_rows;
+                const uint16_t* xr =
+                    alive ? kb + (size_t)page * kpage + (size_t)(srow % bs) * krow : nullptr;
+                uint16_t* or_ =
+                    ref.data() + (((size_t)(i / bs) * heads + (size_t)h) * bs + (size_t)(i % bs)) * 512;
+                for (int c = 0; c < 128; ++c) {
+                    double s = 0;
+                    if (alive)
+                        for (long long d = 0; d < D; ++d)
+                            s += (double)bf16_to_f32(xr[d]) * bf16_to_f32(wb[(size_t)(h * 256 + c) * wrow + d]);
+                    or_[c] = alive ? f32_to_bf16((float)s) : 0;
+                }
+                for (int t = 0; t < RD; ++t) or_[128 + t] = alive ? xr[D + t] : 0;
+                for (int t = 0; t < RD; ++t) or_[192 + t] = 0;
+                for (int c = 0; c < 128; ++c) {
+                    double s = 0;
+                    if (alive)
+                        for (long long d = 0; d < D; ++d)
+                            s += (double)bf16_to_f32(xr[d]) *
+                                 bf16_to_f32(wb[(size_t)(h * 256 + 128 + c) * wrow + d]);
+                    or_[256 + c] = alive ? f32_to_bf16((float)s) : 0;
+                }
+                for (int t = 0; t < 128; ++t) or_[384 + t] = 0;
+            }
+        RadArgs ra{};
+        ra.t = ts.data(); ra.n_t = 7; ra.p = ps.data(); ra.n_p = (int)ps.size();
+        vtrace("mla_expand_paged: row launch");
+        const int grc = row->launch(&ra, nullptr);
+        vtrace("mla_expand_paged: device sync");
+        const hipError_t he = hipDeviceSynchronize();
+        std::vector<uint8_t> got(buf[4].size());
+        hipMemcpy(got.data(), dev[4], got.size(), hipMemcpyDeviceToHost);
+        const uint16_t* go = (const uint16_t*)(got.data() + 128);
+        std::vector<bool> written(got.size(), false);
+        bool gemm = grc == RAD_OK && he == hipSuccess, exact = gemm, guards = gemm;
+        float max_error = 0;
+        if (gemm)
+            for (long long h = 0; h < heads; ++h)
+                for (long long i = 0; i < rows; ++i) {
+                    const long long srow = offset + i;
+                    const int32_t page = table[srow / bs];
+                    const bool alive = srow < seqused && page >= 0 && page < pages;
+                    const uint16_t* ow =
+                        ref.data() + (((size_t)(i / bs) * heads + (size_t)h) * bs + (size_t)(i % bs)) * 512;
+                    const uint16_t* oh =
+                        go + (size_t)(i / bs) * ospg + (size_t)h * ohs + (size_t)(i % bs) * orr;
+                    for (int c = 0; c < 512; ++c) {
+                        const size_t b = 128 + ((size_t)(i / bs) * ospg + (size_t)h * ohs +
+                                                (size_t)(i % bs) * orr + (size_t)c) * 2;
+                        written[b] = written[b + 1] = true;
+                        if (!alive || (c >= 128 && c < 256) || c >= 384)
+                            exact = exact && oh[c] == ow[c];
+                        else {
+                            const float wv = bf16_to_f32(ow[c]), av = bf16_to_f32(oh[c]);
+                            const float error = std::fabs(av - wv);
+                            max_error = std::max(max_error, error);
+                            gemm = gemm && std::isfinite(av) && error <= 0.0001f + 0.008f * std::fabs(wv);
+                        }
+                    }
+                }
+        for (size_t j = 0; j < got.size(); ++j)
+            if (!written[j] && got[j] != 0xa5) guards = false;
+        /* The per-sequence extent: the block's live rows, clamped to [0, M]. */
+        std::vector<uint8_t> egot(128 + 4);
+        hipMemcpy(egot.data(), dev[5], egot.size(), hipMemcpyDeviceToHost);
+        const int32_t eo_got = ((const int32_t*)(egot.data() + 128))[0];
+        const int32_t eo_want =
+            seqused > offset ? (seqused - offset < rows ? (int32_t)(seqused - offset) : (int32_t)rows) : 0;
+        if (gemm)
+            ok(fmt("mla_expand_paged rows=%lld heads=%lld offset=%lld: GEMM half max error %.8g",
+                   (long long)rows, (long long)heads, (long long)offset, max_error)
+                   .c_str());
+        else
+            fail("mla_expand_paged rows=%lld heads=%lld offset=%lld: GEMM half out of the family "
+                 "bound (max error %.8g), launch %d sync %d",
+                 (long long)rows, (long long)heads, (long long)offset, max_error, grc, (int)he);
+        if (exact)
+            ok(fmt("mla_expand_paged rows=%lld heads=%lld: rope, pads and %lld dead rows bit for bit",
+                   (long long)rows, (long long)heads, (long long)zero_rows)
+                   .c_str());
+        else
+            fail("mla_expand_paged rows=%lld heads=%lld: rope, pads or dead rows differ",
+                 (long long)rows, (long long)heads);
+        if (guards)
+            ok(fmt("mla_expand_paged rows=%lld heads=%lld: pitched tensors and guards",
+                   (long long)rows, (long long)heads)
+                   .c_str());
+        else
+            fail("mla_expand_paged rows=%lld heads=%lld: a guard byte moved",
+                 (long long)rows, (long long)heads);
+        if (grc == RAD_OK && eo_got == eo_want)
+            ok(fmt("mla_expand_paged rows=%lld offset=%lld: extent %d (want %d)", (long long)rows,
+                   (long long)offset, (int)eo_got, (int)eo_want)
+                   .c_str());
+        else
+            fail("mla_expand_paged rows=%lld offset=%lld: extent %d (want %d), launch %d",
+                 (long long)rows, (long long)offset, (int)eo_got, (int)eo_want, grc);
+        for (void* p : dev) if (p) hipFree(p);
+    }
+#undef EP_PI
+#undef EP_PS
+#endif
+}
 static void check_ar_two_rank() {
     std::printf("== two-rank all-reduce, ranks as threads\n");
 #ifndef RAD_HAVE_HIP
@@ -9712,6 +10323,8 @@ int main(int argc, char** argv) {
         check_rope_table_numerics();
         check_index_ops_numerics();
         check_prefetch_numerics();
+        check_mla_attn_numerics();
+        check_mla_expand_paged();
         check_ar_two_rank();
         check_mul_weight_numerics();
         check_chan_affine_numerics();

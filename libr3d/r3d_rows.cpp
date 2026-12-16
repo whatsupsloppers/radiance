@@ -1446,6 +1446,9 @@ static const RadConstraint cAttnDenseH512G8[] = {
 static const RadConstraint cAttnDenseH384[] = {
     C_EQ("head_dim", 384), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
+/* The dense lattice's remaining (head_dim, gqa) pairs, halo_attn_dense_bf16.hip's and
+ * halo_attn_gen.hip's wide kernel's (wave 2's port of libhalo's table; the kernels are the same
+ * units libr3d already compiles for the h80/h128/h384 rows). */
 static const RadConstraint cAttnDenseH512[] = {
     C_EQ("head_dim", 512), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
@@ -1784,6 +1787,63 @@ static const RadConstraint cHaloArLnHadQuantI8[] = {
     C_P2P,
 };
 
+/* mla_attn's three forms and their E4M3-cache companions, as libr4d states them: the wave row
+ * takes any head count, the matrix row a multiple of 8, the rows row 64 (GLM's prefill splits MLA
+ * by rows, a rank holding every head of its rows). The fp8 rows rank above the bf16 rows (which
+ * state no kv_dtype and would otherwise also match), in the bf16 rows' order among themselves. */
+static const RadConstraint cMlaAttn[] = {
+    C_GE("M", 1),      C_LE("M", 65535),  C_EQ("latent_dim", 512), C_GE("heads", 1),
+    C_LE("heads", 64), C_GE("blocks", 1), C_EQ("block_size", 4),   C_IN("dtype", "bf16")
+};
+static const RadConstraint cMlaMatrix[] = { C_GE("M", 1),
+                                            C_LE("M", 65535),
+                                            C_EQ("latent_dim", 512),
+                                            C_GE("heads", 8),
+                                            C_LE("heads", 64),
+                                            C_DIV("heads", 8),
+                                            C_GE("blocks", 1),
+                                            C_EQ("block_size", 4),
+                                            C_IN("dtype", "bf16") };
+static const RadConstraint cMlaRows[] = { C_GE("M", 1),         C_LE("M", 65535),
+                                          C_EQ("latent_dim", 512), C_EQ("heads", 64),
+                                          C_GE("blocks", 1),       C_EQ("block_size", 4),
+                                          C_IN("dtype", "bf16") };
+static const RadConstraint cMlaAttnFp8[] = {
+    C_GE("M", 1),      C_LE("M", 65535),  C_EQ("latent_dim", 512), C_GE("heads", 1),
+    C_LE("heads", 64), C_GE("blocks", 1), C_EQ("block_size", 4),   C_IN("dtype", "bf16"),
+    C_IN("kv_dtype", "fp8_e4m3")
+};
+static const RadConstraint cMlaMatrixFp8[] = { C_GE("M", 1),
+                                               C_LE("M", 65535),
+                                               C_EQ("latent_dim", 512),
+                                               C_GE("heads", 8),
+                                               C_LE("heads", 64),
+                                               C_DIV("heads", 8),
+                                               C_GE("blocks", 1),
+                                               C_EQ("block_size", 4),
+                                               C_IN("dtype", "bf16"),
+                                               C_IN("kv_dtype", "fp8_e4m3") };
+static const RadConstraint cMlaRowsFp8[] = { C_GE("M", 1),         C_LE("M", 65535),
+                                             C_EQ("latent_dim", 512), C_EQ("heads", 64),
+                                             C_GE("blocks", 1),       C_EQ("block_size", 4),
+                                             C_IN("dtype", "bf16"),   C_IN("kv_dtype", "fp8_e4m3") };
+/* The decompressed chain's expand, gate and pack rows, as libr4d states them. */
+static const RadConstraint cMlaExpandPaged[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
+    C_EQ("latent_dim", 512), C_EQ("rope_dim", 64), C_GE("block_size", 1), C_LE("block_size", 256),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMlaGateSlice[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
+    C_GE("in_dim", 128), C_LE("in_dim", 512), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMlaQPack[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMlaExpandRows[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
+    C_EQ("latent_dim", 512), C_EQ("rope_dim", 64), C_IN("dtype", "bf16"),
+};
 extern "C" {
 int  halo_rad_ar_init(const RadParam*, int, int rank, int world, void** out);
 void halo_rad_ar_fini(void*);
@@ -3425,6 +3485,80 @@ ROW_DEV("ar_gather_hc_write_4rank", "ar_gather_hc_write", "norm",
     "bf16 throughout; the gather's sums and narrows are moe_gather's (round-to-nearest-even, the shared arm's product rounded before the add), the sum in fp32 in ascending rank order and rounded to bf16 exactly as the four-rank exact all-reduce stores it, and the write in hc_write's arithmetic over that bf16 value -- byte-identical to the three kernels it replaces",
     R3D_PRIO_ONLY, cHaloArGatherHcWrite4, ROW(tHaloAr), nullptr, halo_rad_ar_hc_wide_init, halo_rad_ar_fini, halo_rad_ar_gather_hc_write_4rank, halo_rad_ar_gather_hc_write_scratch, nullptr, nullptr, nullptr, nullptr, r3d_fuse_ar_gather_hc_write),
 
+
+/* ------------------------------------------------------------------ r3d_mla.hip
+ *
+ * mla_attn's three forms over the shared latent cache. The wave row is libr4d's vectorised kernel
+ * ported whole; the matrix and rows rows land over the same kernel at their own head bands --
+ * libr4d's WMMA tile forms are deferred to RDNA3's fragment rewrite (r3d_mla.hip's header says
+ * why), so those rows state the arithmetic they run, not the tiling they borrow. The E4M3 rows
+ * decode each key exactly at the load; every E4M3 value is a bf16, so the arithmetic past the
+ * load is the bf16 rows'.
+ */
+ROW_DEV_NOTUNE("mla_attn_bf16", "mla_attn", "attn",
+    "absorbed MLA with a shared latent cache and split history",
+    "latent_dim=512, heads<=64, block_size=4",
+    "bf16 Q/cache/output, f32 softmax and partials",
+    R3D_PRIO_ONLY, cMlaAttn, r3d_rad_mla_attn, r3d_rad_mla_attn_scratch, nullptr, nullptr, r3d_shape_mla_attn),
+
+ROW_DEV_NOTUNE("mla_attn_matrix_bf16", "mla_attn", "attn",
+    "head-band latent attention with FP32 softmax: the vectorised wave kernel at the matrix row's band (libr4d's WMMA head-tiled form is deferred to RDNA3's fragment rewrite, r3d_mla.hip)",
+    "latent_dim=512, heads a multiple of 8, block_size=4",
+    "bf16 operands, f32 softmax and partials",
+    R3D_PRIO_ONLY + 1, cMlaMatrix, r3d_rad_mla_attn_matrix, r3d_rad_mla_attn_scratch, nullptr, nullptr, r3d_shape_mla_attn),
+
+ROW_DEV_NOTUNE("mla_attn_rows_bf16", "mla_attn", "attn",
+    "row-split latent attention for GLM's prefill, a rank holding every head of its rows: the vectorised wave kernel at the rows row's band (libr4d's WMMA row-tiled form is deferred to RDNA3's fragment rewrite, r3d_mla.hip)",
+    "latent_dim=512, heads=64, block_size=4",
+    "bf16 operands, f32 softmax and partials",
+    R3D_PRIO_ONLY + 2, cMlaRows, r3d_rad_mla_attn_rows, r3d_rad_mla_attn_scratch, nullptr, nullptr, r3d_shape_mla_attn),
+
+ROW_DEV_NOTUNE("mla_attn_rows_fp8kv", "mla_attn", "attn",
+    "mla_attn_rows_bf16 over an E4M3 latent cache, each key decoded exactly to bf16 at the load",
+    "latent_dim=512, heads=64, block_size=4",
+    "bf16 Q/output, fp8-e4m3 cache at descale 1; f32 softmax and partials",
+    R3D_PRIO_ONLY + 5, cMlaRowsFp8, r3d_rad_mla_attn_rows_fp8kv, r3d_rad_mla_attn_scratch, nullptr, nullptr, r3d_shape_mla_attn),
+
+ROW_DEV_NOTUNE("mla_attn_matrix_fp8kv", "mla_attn", "attn",
+    "mla_attn_matrix_bf16 over an E4M3 latent cache, each key decoded exactly to bf16 at the load",
+    "latent_dim=512, heads a multiple of 8, block_size=4",
+    "bf16 Q/output, fp8-e4m3 cache at descale 1; f32 softmax and partials",
+    R3D_PRIO_ONLY + 4, cMlaMatrixFp8, r3d_rad_mla_attn_matrix_fp8kv, r3d_rad_mla_attn_scratch, nullptr, nullptr, r3d_shape_mla_attn),
+
+ROW_DEV_NOTUNE("mla_attn_fp8kv", "mla_attn", "attn",
+    "mla_attn_bf16 over an E4M3 latent cache, each key decoded exactly at the load",
+    "latent_dim=512, heads<=64, block_size=4",
+    "bf16 Q/output, fp8-e4m3 cache at descale 1, f32 softmax and partials",
+    R3D_PRIO_ONLY + 3, cMlaAttnFp8, r3d_rad_mla_attn_fp8kv, r3d_rad_mla_attn_scratch, nullptr, nullptr, r3d_shape_mla_attn),
+
+/* The decompressed prefill chain's expand, gate and pack rows (worker H's ledger, from libr4d).
+ * All four are vectorised f32 element-wise kernels, ported verbatim but for the launch path;
+ * mla_expand_paged_bf16's offset operand is a host praw the launcher reads on the host, so the
+ * row loop builds that case by hand (build_mla_expand_paged) and check_mla_expand_paged carries
+ * the value checks against the host fold -- libref has no row for these ops. */
+ROW_DEV_NOTUNE("mla_expand_paged_bf16", "mla_expand_paged", "attn",
+    "the latent cache's block rows through kv_b into the decompressed prefill's scratch page",
+    "latent_dim=512, rope_dim=64, heads<=64, block_size<=256; one page table a sequence",
+    "bf16 cache, weights and output; fp32 arithmetic",
+    R3D_PRIO_ONLY, cMlaExpandPaged, r3d_rad_mla_expand_paged, nullptr, nullptr, nullptr, r3d_shape_mla_expand_paged),
+
+ROW_DEV_NOTUNE("mla_gate_slice_bf16", "mla_gate_slice", "attn",
+    "the paged_store gate and rounding chain on the decompressed prefill's output row",
+    "in_dim 128-512, heads<=64; pitched tensors",
+    "bf16 input, gate and output; fp32 arithmetic",
+    R3D_PRIO_ONLY, cMlaGateSlice, r3d_rad_mla_gate_slice, nullptr, nullptr, nullptr, r3d_shape_mla_gate_slice),
+
+ROW_DEV_NOTUNE("mla_q_pack_bf16", "mla_q_pack", "attn",
+    "the decompressed prefill's query rows into the padded 256-wide head layout",
+    "heads<=64; the pad columns zero",
+    "bf16 input and output",
+    R3D_PRIO_ONLY, cMlaQPack, r3d_rad_mla_q_pack, nullptr, nullptr, nullptr, r3d_shape_mla_q_pack),
+
+ROW_DEV_NOTUNE("mla_expand_rows_bf16", "mla_expand_rows", "attn",
+    "the arch's row buffer's rows through kv_b into the decompressed prefill's scratch page",
+    "latent_dim=512, rope_dim=64, heads<=64; the page's first rows",
+    "bf16 rows, weights and output; fp32 arithmetic",
+    R3D_PRIO_ONLY, cMlaExpandRows, r3d_rad_mla_expand_rows, nullptr, nullptr, nullptr, r3d_shape_mla_expand_rows),
 };
 #undef ROW_DEV_NOTUNE
 #undef ROW_DEV
