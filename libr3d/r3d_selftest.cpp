@@ -666,6 +666,23 @@ static void check_shapes() {
                   PI("causal", 1), PI("window", 2048), PS("q_dtype", "bf16"),
                   PS("kv_dtype", "i8"), PI("n_head", 16), PI("max_seqs", 1),
                   PI("max_ctx", 132096) } },
+        /* The DFlash2 drafter's band: head_dim 128, gqa 8, window 2048 over the int8 cache
+         * (rows attn_prefill_h128_gqa8w_i8 / attn_decode_h128_gqa8w_i8). */
+        { "attn_paged", { PI("q_len", 8), PI("head_dim", 128), PI("gqa", 8), PI("block_size", 16),
+                          PI("causal", 1), PI("window", 2048), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "i8"), PI("n_head", 16), PI("ctx", 4096),
+                          PI("max_ctx", 4096), PI("max_seqs", 4) } },
+        /* The h128 i8 lattice's other ratios: gqa 1 (Unlimited-OCR's MHA decoder, window 0) and
+         * gqa 2 windowed (Qwen3-ASR's decoder family); the gqa 4 windowed band is the geometry
+         * above the int8 one. */
+        { "attn_paged", { PI("q_len", 1), PI("head_dim", 128), PI("gqa", 1), PI("block_size", 16),
+                          PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "i8"), PI("n_head", 10), PI("max_seqs", 4),
+                          PI("max_ctx", 4096) } },
+        { "attn_paged", { PI("q_len", 5), PI("head_dim", 128), PI("gqa", 2), PI("block_size", 16),
+                          PI("causal", 0), PI("window", 2048), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "i8"), PI("n_head", 16), PI("max_seqs", 8),
+                          PI("max_ctx", 262144) } },
         { "row_topk", { PI("M", 1792), PI("N", 130560), PI("R", 16), PS("dtype", "bf16") } },
         { "sample_argmax", { PI("M", 2048), PI("n_vocab", 130560) } },
         { "sample_temp", { PI("M", 2048), PI("n_vocab", 130560) } },
@@ -7157,6 +7174,27 @@ static void check_attn_decode_h256_i8() {
         { "attn_decode_h128_gqa8w_i8", 8, 1, 1, nullptr, false, 1, 128 },
         { "attn_decode_h128_gqa8w_i8", 8, 4, 1, nullptr, false, 2048, 128 },
         { "attn_decode_h128_gqa8w_i8", 8, 8, 1, nullptr, false, 31, 128 },
+        /* The DFlash2 drafter's windowed gqa 8 (RadixArk/Qwen4-35B-A3B-Dflash2): head_dim 128,
+         * window 2048 over the int8 cache on the generic h128 kernel's i8 leg; the prefill cases
+         * take the 64-window (bites at context 100) and the 1024-window (bites at 2500). The
+         * oracle windows causal rows only, as above. */
+        { "attn_decode_h128_gqa8w16_i8", 8, 1, 1, nullptr, false, 2048, 128 },
+        { "attn_decode_h128_gqa8w16_i8", 8, 8, 1, nullptr, false, 2048, 128 },
+        { "attn_prefill_h128_gqa8w_i8", 8, 20, 1, nullptr, false, 64, 128 },
+        { "attn_prefill_h128_gqa8w_i8", 8, 20, 1, nullptr, false, 1024, 128 },
+        /* The rest of the h128 i8 lattice, one case per row (the oracle windows causal rows
+         * only, so the windowed cases are causal): gqa 1 and 2 window 0, the gqa 2 windowed
+         * pair, and the gqa 1/4 any-window rows (window 1024 bites at context 2500, not at 100). */
+        { "attn_decode_h128_gqa1_i8", 1, 8, 1, nullptr, false, 0, 128 },
+        { "attn_prefill_h128_gqa1_i8", 1, 20, 1, nullptr, false, 0, 128 },
+        { "attn_window_h128_gqa1_i8kv", 1, 5, 1, nullptr, false, 1024, 128 },
+        { "attn_decode_h128_gqa2_i8", 2, 8, 1, nullptr, false, 0, 128 },
+        { "attn_prefill_h128_gqa2_i8", 2, 20, 1, nullptr, false, 0, 128 },
+        { "attn_decode_h128_gqa2w_i8", 2, 16, 1, nullptr, false, 2048, 128 },
+        { "attn_prefill_h128_gqa2w_i8", 2, 20, 1, nullptr, false, 1024, 128 },
+        { "attn_window_h128_gqa4_i8kv", 4, 5, 1, nullptr, false, 1024, 128 },
+        { "attn_decode_h128_gqa8w0_i8", 8, 8, 1, nullptr, false, 0, 128 },
+        { "attn_prefill_h128_gqa8_i8", 8, 20, 1, nullptr, false, 0, 128 },
         { "attn_qrow_decode_h256_gqa2_bf16kv", 2, 1, 1, nullptr, true, 1024 },
         { "attn_qrow_decode_h256_gqa2_bf16kv", 2, 16, 1, nullptr, true, 1024 },
         { "attn_qrow_decode_h256_gqa2_i8", 2, 1, 1, nullptr, false, 1024 },

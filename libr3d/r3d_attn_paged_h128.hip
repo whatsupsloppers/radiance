@@ -11,11 +11,15 @@
  *     kv_cache[num_blocks, kv_heads, block_size, 2 * head_dim]      K then V inside a slot
  *
  * A slot's K is 128 elements and V the 128 after it, so a key's row is a 512-byte pair and both
- * halves are 16-byte aligned at every slot. `block_table[seq, j / block_size]` names the block
- * holding key j; ids may repeat, so one block can serve several keys. A negative entry is an
- * unmapped block and hides its keys (the engine's allocator frees a sequence by writing -1 into
- * its rows). `seqused[seq]` is the sequence's total key count, this step's query rows included, so
- * query row i of a len_s-row step sits at absolute position `seqused[s] - len_s + i`. One kernel
+ * halves are 16-byte aligned at every slot. The int8 cache keeps the same paged shape with a
+ * 260-byte token row instead: the K codes, the V codes, and the two f16 scales at offsets 256 and
+ * 258 (libref's kv_i8_scale reading, as rad_builder.h's RAD_I8 group states); the slot stride is
+ * then 260 bytes, a slot's chunks sit off a 16-byte boundary, and the staging reads those in
+ * dwords. `block_table[seq, j / block_size]` names the block holding key j; ids may repeat, so one
+ * block can serve several keys. A negative entry is an unmapped block and hides its keys (the
+ * engine's allocator frees a sequence by writing -1 into its rows). `seqused[seq]` is the
+ * sequence's total key count, this step's query rows included, so query row i of a len_s-row step
+ * sits at absolute position `seqused[s] - len_s + i`. One kernel
  * serves decode (q_len 1), a speculative verify (q_len 7) and a prefill chunk (q_len 2048).
  *
  * ============================== the ragged batch ==============================
@@ -169,17 +173,20 @@
  *
  * ============================== what the shims refuse ==============================
  *
- * head_dim other than 128 (`RAD_E_SHAPE`); a cache dtype other than bf16 and fp8_e4m3 (an f32 cache
- * has no dot2 path, and u8/u4/int8 codes are not this cache form; `RAD_E_DTYPE`); a query dtype
- * other than bf16, and an out dtype that is not the query's (`RAD_E_DTYPE`); gqa outside {1,2,4,8}
- * or not dividing n_head (the wave's head split is a shift); block_size other than 16 (the stage is
- * sized for it); q_len < 1 in a rectangular batch, and a row count < 1 in a ragged one; a row count
- * past 2^31 (num_seqs * q_len, or cu[n_seq]), since row indexing is 32-bit; a q, kv or out stride
- * that puts a slot's halves off a 16-byte boundary, or a row pitch that is not a multiple of 8; a
- * `cu_seqlens` that is not i32 (`RAD_E_DTYPE`; the kernel reads int), not contiguous
- * (`RAD_E_STRIDE`), not [n_seq + 1] (`RAD_E_SHAPE`) or not 4-byte aligned (`RAD_E_ALIGN`); descales
- * attached to a bf16 cache, which the reference ignores and this kernel refuses rather than drops,
- * and one descale plane without the other (`RAD_E_SHAPE`); an output shorter than
+ * head_dim other than 128 (`RAD_E_SHAPE`); a cache dtype other than bf16, fp8_e4m3 and int8 (an
+ * f32 cache has no dot2 path, and u8/u4 codes are not this cache form; `RAD_E_DTYPE`) -- the int8
+ * cache is the kv_store_i8 row form, 2 * head_dim + 4 bytes a token (the layout above); a query
+ * dtype other than bf16, and an out dtype that is not the query's (`RAD_E_DTYPE`); gqa outside
+ * {1,2,4,8} or not dividing n_head (the wave's head split is a shift); block_size other than 16
+ * (the stage is sized for it); q_len < 1 in a rectangular batch, and a row count < 1 in a ragged
+ * one; a row count past 2^31 (num_seqs * q_len, or cu[n_seq]), since row indexing is 32-bit; a q,
+ * kv or out stride that puts a slot's halves off a 16-byte boundary, or a row pitch that is not a
+ * multiple of 8; a `cu_seqlens` that is not i32 (`RAD_E_DTYPE`; the kernel reads int), not
+ * contiguous (`RAD_E_STRIDE`), not [n_seq + 1] (`RAD_E_SHAPE`) or not 4-byte aligned
+ * (`RAD_E_ALIGN`); descales attached to a bf16 or int8 cache -- the int8 cache carries its scales
+ * in the token row, so a descale plane has nothing to descale -- which the reference ignores and
+ * this kernel refuses rather than drops, and one descale plane without the other (`RAD_E_SHAPE`);
+ * an output shorter than
  * rows * n_head * head_dim. A scratch arena too small for the requested `splits` is not refused:
  * the shim lowers `splits` until the partials fit, down to 1, which needs none.
  *
@@ -327,6 +334,10 @@ struct Args {
     const uint16_t* q;                 /* bf16 or f16 (q16), rows x n_head x head_dim */
     const uint16_t* kv;                /* bf16 cache */
     const uint8_t*  kv8;               /* E4M3 cache, when FP8 */
+    const uint8_t*  kvi;               /* int8 cache, when the row's kv_dtype is i8: a token's
+                                        * row is 2 * kHeadDim + 4 bytes -- K codes, V codes, an
+                                        * f16 K scale, an f16 V scale (rad_builder.h's RAD_I8
+                                        * group, libref's kv_i8_scale reading) */
     const int*      bt;                /* block table, i32: the shim refuses i64 indices */
     const int*      su;                /* seqused, i32 */
     const int*      cu;                /* cu_seqlens, n_seq + 1, i32; null = q_len rows each */
@@ -426,12 +437,95 @@ __device__ __forceinline__ void codes16_to_f16x8(const uint8_t* p, float s, uint
     }
 }
 
+/* The cache's dtype as a template parameter: the stage and the kernel's V leg branch on it.
+ * kKVBF16 and kKVFP8 stage as they always have; kKVI8 widens the int8 cache's codes with the
+ * token's f16 scale on the way in, so both walks and the reduce see f16 pairs as for E4M3. */
+enum { kKVBF16 = 0, kKVFP8 = 1, kKVI8 = 2 };
+
+/* Sixteen int8 codes (the same 16 bytes the E4M3 leg's chunk covers) and the token's f16 scale,
+ * as eight f16 pairs: each the code times the scale. The product is exact in f32 (an eight-bit
+ * code into an eleven-bit mantissa) and rounds once to f16, RTNE -- the halo decode body's i8
+ * leg rounds the same product once in f16 arithmetic (r3dh_dt16.h's i8x8_to_f16x4w); the
+ * f16x2_pack above is not used because its hardware rounding is toward zero and the note on it
+ * admits it only for values f16 represents exactly, which a general scale's product is not.
+ *
+ * The product is clamped into the range f16 represents before the conversion, and a non-finite
+ * product stages as zero. The encoder writes what the clamp is sized for: libref's kv_i8_put
+ * stores a scale of at most 515 (absmax / 127, clamped "so 127 times it stays an f16") and codes
+ * of at most +-127, so 127 * 515 = 65405 < 65504 and the clamp never fires on a cache the
+ * encoder wrote -- the staging is bit-identical to the unclamped form there. The scale's two
+ * bytes are device data, though, and any f16 pattern can land there: a corrupted cache, or the
+ * row loop's random fill, can hold NaN, +-infinity, or a finite scale whose product with a code
+ * overflows f16, where f32_to_f16 returns +-infinity and a NaN scale poisons every value of the
+ * slot. Halo's f16-arithmetic leg carries the same two exposures (an f16 multiply overflows the
+ * same way, and a NaN scale is NaN in any arithmetic); this clamp is this kernel's hardening
+ * against them, and it is invisible to every cache the encoder wrote. An infinite or NaN staged
+ * value reaches the scores and the softmax sum -- a NaN score makes the weight NaN, the sum NaN,
+ * and the "no visible key" guard's zero inverse turn the whole row's accumulator NaN -- so the
+ * clamp keeps the tile, and the row, finite for every input; a slot whose scale is garbage stages
+ * finite garbage, which is the garbage it already was without the NaN propagating.
+ *
+ * The codes are read as four dwords rather than one 16-byte vector: the int8 token row is 260
+ * bytes, so a slot's chunks sit 4, 8 or 12 bytes off a 16-byte boundary, and the stage's note
+ * below records that a misaligned 16-byte load is not sound on this hardware. The byte count is
+ * the same either way, the slot's scales are one 4-byte load at a 4-byte-aligned offset (260 is
+ * a multiple of 4), and the wave's reads still coalesce. */
+/* The hardware f16 converts behind the int8 and E4M3 legs' widen-and-narrow, per PR #934's
+ * reviewer (LazySaintDaniel, with Claude, on two RX 7900 XTXs; issuecomment-29379053): the
+ * software f16_to_f32 / f32_to_f16 of r3d_codecs.h are a branchy portable RTNE pair -- the
+ * renormalising loop for subnormals -- and the int8 leg spends 128 of the widenings per visible
+ * key per lane in the second walk's V leg alone; at an 8K context that ran ~10x the bf16 leg's
+ * per-call cost (3.48 ms vs 0.33 ms). r3d_codecs.h's note avoids the hardware convert over its
+ * rounding mode and subnormal flushing; neither bites at these sites, and the reviewer checked
+ * rather than argued:
+ *
+ *   - an exhaustive convert test on gfx1100, built with this file's flags (-O3 -ffp-contract=off,
+ *     no denormal flags): all 65,536 f16 patterns widen to the same f32 bits as f16_to_f32 (NaN
+ *     payloads excluded -- sat_f16prod below never passes a NaN to a convert), and every int8
+ *     code x every finite f16 scale, clamped by sat_f16prod, narrows to the same bits as
+ *     f32_to_f16: 16,252,928 cases, 0 mismatches. Re-run on this tree (gp1-review, 2026-12-08):
+ *     0 mismatches in both parts.
+ *   - the narrow is v_cvt_f16_f32 (round-to-nearest-even); v_cvt_pk_rtz_f16_f32's count is
+ *     unchanged (that is the exact bf16->f16 path of bf16x2_to_f16x2 above); the backend folds
+ *     widen-and-multiply into v_fma_mix_f32, every one of them with a neg(0) addend -- a plain
+ *     multiply rounded once, not a contraction (-ffp-contract=off holds).
+ *   - #934's selftest (314 rows) and greedy text with a fixed draft depth are unchanged by the
+ *     converts; the patched .so is 6.1 MB smaller on the reviewer's build.
+ *
+ * The E4M3 leg shares the second walk's V widening below (the KVD != kKVBF16 branch), so it rides
+ * the same fix; the bf16 V path stays on its shift (e35fdf75). */
+__device__ __forceinline__ float f16b_to_f32(uint16_t h) { return (float)__builtin_bit_cast(_Float16, h); }
+__device__ __forceinline__ uint16_t f32_to_f16b(float f) { return __builtin_bit_cast(uint16_t, (_Float16)f); }
+
+__device__ __forceinline__ float sat_f16prod(float a) {
+    if (a != a) return 0.0f;                 /* a NaN scale, or a zero code times an infinite one */
+    return a > 65504.0f ? 65504.0f : (a < -65504.0f ? -65504.0f : a);
+}
+
+__device__ __forceinline__ void i8codes16_to_f16x8(const uint8_t* p, uint16_t s16, uint32_t* w)
+{
+    const uint32_t* d32 = (const uint32_t*)(const void*)p;
+    const uint32_t d[4] = { d32[0], d32[1], d32[2], d32[3] };
+    const float s = f16b_to_f32(s16);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float a0 = sat_f16prod((float)(int8_t)(uint8_t)(d[j] & 0xffu) * s);
+        const float a1 = sat_f16prod((float)(int8_t)(uint8_t)((d[j] >> 8) & 0xffu) * s);
+        const float a2 = sat_f16prod((float)(int8_t)(uint8_t)((d[j] >> 16) & 0xffu) * s);
+        const float a3 = sat_f16prod((float)(int8_t)(uint8_t)(d[j] >> 24) * s);
+        w[j * 2]     = (uint32_t)f32_to_f16b(a0) | ((uint32_t)f32_to_f16b(a1) << 16);
+        w[j * 2 + 1] = (uint32_t)f32_to_f16b(a2) | ((uint32_t)f32_to_f16b(a3) << 16);
+    }
+}
+
 /* Stage one block of one KV head: 16 slots x 128 elements, K and V, widened to f16 pairs.
  *
  * A slot's halves are 256 bytes each, so an 8-element bf16 chunk is 16 bytes on a 16-byte boundary,
  * and so is a 16-code E4M3 chunk. An 8-code chunk would be 8 bytes, and a misaligned 16-byte load
- * returns wrong data on this hardware; hence the two chunk sizes. The tile is 8 KiB; at 128 threads
- * each thread moves one K and one V chunk for fp8, two of each for bf16.
+ * returns wrong data on this hardware; hence the two chunk sizes. The int8 cache's token row is
+ * 260 bytes, so its chunks are read in dwords (see i8codes16_to_f16x8); the chunk count is the
+ * E4M3 leg's. The tile is 8 KiB; at 128 threads each thread moves one K and one V chunk for fp8,
+ * two of each for bf16.
  *
  * Every offset is 32-bit and the launcher has checked that the whole cache fits in 2^31 elements:
  * 64-bit index arithmetic in this loop would exhaust the scalar registers (see Args).
@@ -440,12 +534,13 @@ __device__ __forceinline__ void codes16_to_f16x8(const uint8_t* p, float s, uint
  * V half is neither loaded nor converted there. A bf16 V is staged as the cache's own pair words,
  * because the second walk widens it to f32 with a shift (bf16w_lo / bf16w_hi), which is libref's
  * value for every bf16 and costs no conversion; K stays f16 pairs, the dot2's operand. An E4M3 V
- * stays f16 pairs: its descale is applied on the way in. */
-template <bool FP8, int NTH, bool WITHV>
+ * stays f16 pairs: its descale is applied on the way in. An int8 V stays f16 pairs too: the
+ * token's f16 V scale is applied on the way in, as for K. */
+template <int KVD, int NTH, bool WITHV>
 __device__ __forceinline__ void stage(Args const& A, uint32_t* sK, uint32_t* sV, int blk, int kh,
                                       float kds, float vds, int tid)
 {
-    constexpr int kC = FP8 ? 16 : 8;                            /* elements a 16-byte chunk */
+    constexpr int kC = (KVD == kKVBF16) ? 8 : 16;                   /* elements a chunk covers */
     constexpr int kCPH = kHeadDim / kC;                         /* chunks a half, a slot */
     constexpr int kChunks = kBlock * kCPH;                      /* 128 code chunks, 256 bf16 */
     constexpr int kIter = kChunks / NTH;   /* bf16: 8, 4, 2 at one, two, four waves */
@@ -465,9 +560,17 @@ __device__ __forceinline__ void stage(Args const& A, uint32_t* sK, uint32_t* sV,
         uint32_t* dk = sK + slot * kPitch + c / 2;
         uint32_t* dv = sV + slot * kPitch + c / 2;
         (void)v0; (void)dv;                                     /* unread when WITHV is false */
-        if constexpr (FP8) {                                    /* codes: element and byte agree */
+        if constexpr (KVD == kKVFP8) {                          /* codes: element and byte agree */
             codes16_to_f16x8(A.kv8 + k0, kds, dk);
             if constexpr (WITHV) codes16_to_f16x8(A.kv8 + v0, vds, dv);
+        } else if constexpr (KVD == kKVI8) {
+            /* The slot's two f16 scales in one dword (K at +2 * head_dim, V at +2; k0 less the
+             * chunk offset is the slot's base, 4-byte aligned), then the codes as above. */
+            const uint32_t sc =
+                *(const uint32_t*)(const void*)(A.kvi + (k0 - c) + 2 * kHeadDim);
+            const uint16_t ksc = (uint16_t)(sc & 0xffffu), vsc = (uint16_t)(sc >> 16);
+            i8codes16_to_f16x8(A.kvi + k0, ksc, dk);
+            if constexpr (WITHV) i8codes16_to_f16x8(A.kvi + v0, vsc, dv);
         } else {
             const r3d_u32x4 ka =
                 *(const __attribute__((address_space(1))) r3d_u32x4*)(const void*)(A.kv + k0);
@@ -547,9 +650,10 @@ __device__ __forceinline__ long long slot_k_off(const Args& A, int blk, int kh, 
  *                      its rows cover the walk, but the ids themselves are device data -- 0 <= id <
  *                      num_blocks is the caller's contract, shared with the reference.
  *                      The fold reads kv-head 0's slot-0 K row at the `stage()` offset, kHeadDim
- *                      elements (256 bytes bf16, 128 fp8), inside a slot's 2*kHeadDim. A negative
- *                      id (an unmapped block, printed -1) folds to 0 and is not dereferenced. */
-template <bool FP8>
+ *                      elements (256 bytes bf16, 128 fp8, 128 int8), inside a slot's 2*kHeadDim.
+ *                      A negative id (an unmapped block, printed -1) folds to 0 and is not
+ *                      dereferenced. */
+template <int KVD>
 __device__ __noinline__ void dev_record(const Args& A, const RowMap& M, long long row, bool row_ok,
                                         long long ctx, int jend_all, long long pos)
 {
@@ -567,7 +671,9 @@ __device__ __noinline__ void dev_record(const Args& A, const RowMap& M, long lon
     r.n_seq = A.n_seq; r.rows = A.rows; r.q_len = A.q_len;
     r.s = M.s; r.len = M.len; r.span = M.span; r.start = M.start;
     r.ctx = ctx; r.pos = pos; r.jcap = jend_all; r.splits = A.splits; r.waves = A.waves;
-    r.kv = (unsigned long long)(uintptr_t)(FP8 ? (const void*)A.kv8 : (const void*)A.kv);
+    r.kv = (unsigned long long)(uintptr_t)(KVD == kKVFP8 ? (const void*)A.kv8
+                                            : KVD == kKVI8 ? (const void*)A.kvi
+                                                           : (const void*)A.kv);
     r.bt = (unsigned long long)(uintptr_t)A.bt;
     r.su = (unsigned long long)(uintptr_t)A.su;
     r.cu = (unsigned long long)(uintptr_t)A.cu;
@@ -607,9 +713,14 @@ __device__ __noinline__ void dev_record(const Args& A, const RowMap& M, long lon
     const long long k0 = b0 >= 0 ? slot_k_off(A, b0, 0, 0) : 0;
     const long long kL = blast >= 0 ? slot_k_off(A, blast, 0, 0) : 0;
     r.slot0 = k0; r.slotL = kL;
-    r.kh  = b0 < 0 ? 0ULL : (FP8 ? fold64(A.kv8 + k0, kHeadDim / 8) : fold64(A.kv + k0, kHeadDim / 4));
+    r.kh  = b0 < 0 ? 0ULL
+          : (KVD == kKVFP8 ? fold64(A.kv8 + k0, kHeadDim / 8)
+          : KVD == kKVI8 ? fold64(A.kvi + k0, kHeadDim / 8)
+                         : fold64(A.kv + k0, kHeadDim / 4));
     r.khL = (kL == 0) ? 0ULL
-          : (FP8 ? fold64(A.kv8 + kL, kHeadDim / 8) : fold64(A.kv + kL, kHeadDim / 4));
+          : (KVD == kKVFP8 ? fold64(A.kv8 + kL, kHeadDim / 8)
+          : KVD == kKVI8 ? fold64(A.kvi + kL, kHeadDim / 8)
+                         : fold64(A.kv + kL, kHeadDim / 4));
     r.spare = blast;                                          /* printed as bL */
     r.spare2 = cols; r.spare3 = 0;
 
@@ -622,8 +733,10 @@ __device__ __noinline__ void dev_record(const Args& A, const RowMap& M, long lon
 }
 
 /* One wave's work: GQA heads x 32/GQA rows, over its slice of one sequence's blocks, for one KV
- * head. CAUSAL and SPLIT are template parameters because both change the loop, not just a flag. */
-template <bool FP8, bool CAUSAL, bool SPLIT, int GQA, int WAVES>
+ * head. CAUSAL and SPLIT are template parameters because both change the loop, not just a flag.
+ * KVD is the cache's dtype (kKVBF16 / kKVFP8 / kKVI8): it changes the stage and the V widening,
+ * not the walk. */
+template <int KVD, bool CAUSAL, bool SPLIT, int GQA, int WAVES>
 __global__ __launch_bounds__(kThreads) R3D_WAVES(4)
 void attn_kernel(const Args A)
 {
@@ -674,7 +787,7 @@ void attn_kernel(const Args A)
      * It sits before the query is widened and the walk starts, so the record covers launches whose
      * rows are all clamped and the writer overlaps the fewest live values. */
     if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0)
-        dev_record<FP8>(A, M, row, row_ok, ctx, jend_all, pos);
+        dev_record<KVD>(A, M, row, row_ok, ctx, jend_all, pos);
 
     /* The workgroup's bounds, not the wave's. All waves share one staged tile, so they must walk
      * exactly the same blocks; a range narrowed to one wave's positions would make waves stage
@@ -734,7 +847,7 @@ void attn_kernel(const Args A)
     for (int b = b0; b < b1; ++b) {
         const int blk = (int)ld_ix(A.bt, (size_t)s * (size_t)A.bt_rs + (size_t)b * (size_t)A.bt_cs);
         group_barrier();
-        if (blk >= 0) stage<FP8, kNThr, false>(A, sK, sV, blk, kh, kds, vds, tid);
+        if (blk >= 0) stage<KVD, kNThr, false>(A, sK, sV, blk, kh, kds, vds, tid);
         group_barrier();
         if (blk < 0) continue;
         const int j0 = b * kBlock;
@@ -764,7 +877,7 @@ void attn_kernel(const Args A)
     for (int b = b0; b < b1; ++b) {
         const int blk = (int)ld_ix(A.bt, (size_t)s * (size_t)A.bt_rs + (size_t)b * (size_t)A.bt_cs);
         group_barrier();
-        if (blk >= 0) stage<FP8, kNThr, true>(A, sK, sV, blk, kh, kds, vds, tid);
+        if (blk >= 0) stage<KVD, kNThr, true>(A, sK, sV, blk, kh, kds, vds, tid);
         group_barrier();
         if (blk < 0 || !(mx > -INFINITY)) continue;
         const int j0 = b * kBlock;
@@ -779,9 +892,9 @@ void attn_kernel(const Args A)
             for (int p = 0; p < kPairs; ++p) {
                 const uint32_t q2 = vp[p];
                 const int d = 2 * p;
-                if constexpr (FP8) {
-                    acc[d] = acc[d] + w * f16_to_f32((uint16_t)(q2 & 0xffffu));
-                    acc[d + 1] = acc[d + 1] + w * f16_to_f32((uint16_t)(q2 >> 16));
+                if constexpr (KVD != kKVBF16) {   /* E4M3 and int8 stage V as f16 pairs */
+                    acc[d] = acc[d] + w * f16b_to_f32((uint16_t)(q2 & 0xffffu));
+                    acc[d + 1] = acc[d + 1] + w * f16b_to_f32((uint16_t)(q2 >> 16));
                 } else {
                     acc[d] = acc[d] + w * bf16w_lo(q2);
                     acc[d + 1] = acc[d + 1] + w * bf16w_hi(q2);
@@ -908,7 +1021,7 @@ int fill(Args& A, long q, long kv, long bt, long seqused, long k_desc, long v_de
     if (gqa != 1 && gqa != 2 && gqa != 4 && gqa != 8) return -2;    /* the wave split is a shift */
     if (n_head % gqa) return -2;
     if (window < 0 || max_ctx < 1) return -2;
-    if (kv_dt != RAD_BF16 && kv_dt != RAD_F8E4M3) return -1;        /* RAD_E_DTYPE */
+    if (kv_dt != RAD_BF16 && kv_dt != RAD_F8E4M3 && kv_dt != RAD_I8) return -1;  /* RAD_E_DTYPE */
     if (!q || !kv || !bt || !seqused) return -1;
 
     const int kv_heads = n_head / gqa;
@@ -924,14 +1037,17 @@ int fill(Args& A, long q, long kv, long bt, long seqused, long k_desc, long v_de
     A.q = (const uint16_t*)(uintptr_t)q;
     A.kv = kv_dt == RAD_BF16 ? (const uint16_t*)(uintptr_t)kv : nullptr;
     A.kv8 = kv_dt == RAD_F8E4M3 ? (const uint8_t*)(uintptr_t)kv : nullptr;
+    A.kvi = kv_dt == RAD_I8 ? (const uint8_t*)(uintptr_t)kv : nullptr;
     A.bt = (const int*)(uintptr_t)bt;
     A.su = (const int*)(uintptr_t)seqused;
     A.cu = (const int*)(uintptr_t)cu;
     A.kds = (const float*)(uintptr_t)k_desc;
     A.vds = (const float*)(uintptr_t)v_desc;
-    /* The dense cache: a slot's K is 128 elements, V the 128 after it. Every stride has to fit the
+    /* The dense cache: a slot's K is 128 elements, V the 128 after it; the int8 cache's token row
+     * carries the two f16 scales after them (2 * kHeadDim + 4 bytes). For the int8 cache an
+     * element is a byte, so the stride arithmetic below is unchanged. Every stride has to fit the
      * 32-bit form the kernel's addressing uses. */
-    A.so = 2 * kHeadDim;
+    A.so = kv_dt == RAD_I8 ? 2 * kHeadDim + 4 : 2 * kHeadDim;
     A.sh = block_size * A.so;
     A.sb = kv_heads * A.sh;
     A.sd = 1;
@@ -968,7 +1084,8 @@ int fill(Args& A, long q, long kv, long bt, long seqused, long k_desc, long v_de
     if (r3d_trace_on())
     {
         (void)hipDeviceSynchronize();
-        const char* kvb = A.kv8 ? (const char*)A.kv8 : (const char*)A.kv;
+        const char* kvb = A.kvi ? (const char*)A.kvi
+                        : (A.kv8 ? (const char*)A.kv8 : (const char*)A.kv);
         for (int s = 0; s < (int)num_seqs && s < 4; ++s) {
             int row[16];
             if (hipMemcpy(row, (const char*)A.bt + (size_t)s * (size_t)bt_rs * sizeof(int),
@@ -1066,29 +1183,33 @@ int launch(const Args& A, long out, long stream)
                            : (A.q_len + tpb - 1) / tpb * A.n_seq;
     dim3 grid((unsigned)tiles, (unsigned)A.kv_heads,
               (unsigned)(A.splits > 1 ? A.splits : 1));
-    const bool fp8 = A.kv8 != nullptr;
+    const int kvt = A.kvi ? kKVI8 : (A.kv8 ? kKVFP8 : kKVBF16);
     const bool causal = A.causal != 0;
     hipStream_t st = (hipStream_t)(uintptr_t)stream;
 
-#define R3D_ATTN(FP8V, CAUSALV, SPLITV, GQAV, WAVESV)                          \
-    R3D_KLAUNCH((attn_kernel<FP8V, CAUSALV, SPLITV, GQAV, WAVESV>), grid,       \
+#define R3D_ATTN(KVDV, CAUSALV, SPLITV, GQAV, WAVESV)                          \
+    R3D_KLAUNCH((attn_kernel<KVDV, CAUSALV, SPLITV, GQAV, WAVESV>), grid,      \
                 dim3(WAVESV * 32), st, B)
 
+/* The four (causal, split) combinations: `cs` is two bits and all four are reachable (a
+ * single-sequence causal decode picks splits 4 itself: pick_splits(1, 1, 8) = 4). Each needs its
+ * own arm: a causal split launch routed to the non-causal instantiation would take its maximum
+ * over keys the row must not see. */
+#define R3D_ATTN_CS(KVDV, GQAV, WAVESV)                                        \
+    do {                                                                       \
+        if (cs == 0) R3D_ATTN(KVDV, false, false, GQAV, WAVESV);               \
+        else if (cs == 1) R3D_ATTN(KVDV, true, false, GQAV, WAVESV);           \
+        else if (cs == 2) R3D_ATTN(KVDV, false, true, GQAV, WAVESV);           \
+        else R3D_ATTN(KVDV, true, true, GQAV, WAVESV);                         \
+    } while (0)
+
+/* The cache dtype's three instantiations, each over the four combinations above. */
 #define R3D_ATTN_SEL(GQAV, WAVESV)                                             \
     do {                                                                       \
         if constexpr (waves_ok<GQAV, WAVESV>::value) {                          \
-            /* `sel` is three bits and all eight combinations are reachable (a single-sequence    \
-             * causal decode picks splits 4 itself: pick_splits(1, 1, 8) = 4). Each needs its own   \
-             * arm: a causal split launch routed to the non-causal instantiation would take its     \
-             * maximum over keys the row must not see. */                                           \
-            if (sel == 0) R3D_ATTN(false, false, false, GQAV, WAVESV);         \
-            else if (sel == 1) R3D_ATTN(true, false, false, GQAV, WAVESV);     \
-            else if (sel == 2) R3D_ATTN(false, true, false, GQAV, WAVESV);     \
-            else if (sel == 3) R3D_ATTN(true, true, false, GQAV, WAVESV);      \
-            else if (sel == 4) R3D_ATTN(false, false, true, GQAV, WAVESV);     \
-            else if (sel == 5) R3D_ATTN(true, false, true, GQAV, WAVESV);      \
-            else if (sel == 6) R3D_ATTN(false, true, true, GQAV, WAVESV);      \
-            else R3D_ATTN(true, true, true, GQAV, WAVESV);                     \
+            if (kvt == kKVBF16) R3D_ATTN_CS(kKVBF16, GQAV, WAVESV);            \
+            else if (kvt == kKVFP8) R3D_ATTN_CS(kKVFP8, GQAV, WAVESV);         \
+            else R3D_ATTN_CS(kKVI8, GQAV, WAVESV);                             \
         }                                                                      \
     } while (0)
 
@@ -1099,7 +1220,7 @@ int launch(const Args& A, long out, long stream)
         else R3D_ATTN_SEL(GQAV, 4);                                            \
     } while (0)
 
-    const int sel = (fp8 ? 1 : 0) | (causal ? 2 : 0) | (A.splits > 1 ? 4 : 0);
+    const int cs = (causal ? 1 : 0) | (A.splits > 1 ? 2 : 0);
     /* Clear the error flag here, after the arguments are staged and before the chevron, and read
      * it right after. `hipGetLastError()` reports the first error since it was last cleared, so
      * without the clear this launch would be blamed for an earlier op's error.
@@ -1114,6 +1235,7 @@ int launch(const Args& A, long out, long stream)
     }
 #undef R3D_ATTN_GQA
 #undef R3D_ATTN_SEL
+#undef R3D_ATTN_CS
 #undef R3D_ATTN
     {
         const hipError_t ke = hipGetLastError();
@@ -1499,7 +1621,8 @@ int attn_shim(const RadArgs* a, RadStream s, bool decode)
      * "bf16 f16" requires it. */
     if (Q->dtype != RAD_BF16) return R3D_NO(RAD_E_DTYPE);
     if (O->dtype != Q->dtype) return R3D_NO(RAD_E_DTYPE);
-    if (KV->dtype != RAD_BF16 && KV->dtype != RAD_F8E4M3) return R3D_NO(RAD_E_DTYPE);
+    if (KV->dtype != RAD_BF16 && KV->dtype != RAD_F8E4M3 && KV->dtype != RAD_I8)
+        return R3D_NO(RAD_E_DTYPE);
     if (BT->dtype != RAD_I32 || SU->dtype != RAD_I32) return R3D_NO(RAD_E_DTYPE);
     const bool quant = KV->dtype == RAD_F8E4M3;
     /* A quantised cache without descale planes has scale 1.0. The reference reads the planes only
@@ -1510,7 +1633,8 @@ int attn_shim(const RadArgs* a, RadStream s, bool decode)
      * (`A.kds ? ... : 1.0f`). */
     const bool kgiven = KDS && KDS->data, vgiven = VDS && VDS->data;
     if (!quant && (kgiven || vgiven))
-        return R3D_NO(RAD_E_SHAPE);   /* a bf16 cache has no scales; refused, not ignored */
+        return R3D_NO(RAD_E_SHAPE);   /* a bf16 cache has no scales and the int8 cache carries
+                                       * them in the token row; refused, not ignored */
     if (quant && kgiven && !r3d_is_f32(KDS)) return R3D_NO(RAD_E_DTYPE);
     if (quant && vgiven && !r3d_is_f32(VDS)) return R3D_NO(RAD_E_DTYPE);
 
@@ -1520,9 +1644,11 @@ int attn_shim(const RadArgs* a, RadStream s, bool decode)
     const int block_size = (int)r3d_geti_or(a, "block_size", r3d_dim(KV, 2));
     if (block_size != kBlock) return R3D_NO(RAD_E_SHAPE);
     if (r3d_dim(KV, 1) != kv_heads) return R3D_NO(RAD_E_SHAPE);
-    /* The slot stride is hardcoded to 2 * kHeadDim in fill() (K then V in one slot), so a
-     * wider-last-dim cache would be read at the wrong stride: exact, not a lower bound. */
-    if (r3d_dim(KV, 3) != 2 * kHeadDim) return R3D_NO(RAD_E_SHAPE);
+    /* The slot stride is hardcoded in fill() (K then V in one slot, the int8 cache's two f16
+     * scales after them), so a wider-last-dim cache would be read at the wrong stride: exact, not
+     * a lower bound. */
+    const int kvw = KV->dtype == RAD_I8 ? 2 * kHeadDim + 4 : 2 * kHeadDim;
+    if (r3d_dim(KV, 3) != kvw) return R3D_NO(RAD_E_SHAPE);
     const long long nb = r3d_dim(KV, 0);
     const int max_ctx = (int)(nb * block_size);
     const int max_blocks = (int)((max_ctx + block_size - 1) / block_size);
