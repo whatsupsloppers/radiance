@@ -1192,6 +1192,74 @@ static const RadConstraint cAttnDecodeH128G8I8[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_GE("q_len", 1), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
+/* This wave's h128 lattice remainder (libhalo's gqa-7 and gqa-16 units, halo_attn_paged_h128_gqa7.hip
+ * / _gqa16.hip): the split-KV decode body at the ratios, window 0 as the rows state. The decode
+ * verify width is the body's MAXR over the ratio -- 63 / 7 = 9 query positions at gqa 7 (the unit
+ * lowers its row tiles to hold 63), 128 / 16 = 8 at gqa 16 (the eight-row-tile kernel, which the
+ * body allows at head_dim 128 where a row tile is one wave). The prefill legs are causal only. */
+static const RadConstraint cAttnDecodeH128G7Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 7), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 9), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeH128G7I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 7), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 9), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH128G16Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeH128G16I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH128G7Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 7), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnPrefillH128G7I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 7), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH128G16Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnPrefillH128G16I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+/* head_dim 256 at 4 queries per KV head, paged block 16 (libhalo's gqa-4 unit's H256 leg, the
+ * decode verify width 64 / 4 = 16 query rows) and at 1 (libr4d's gqa-1 unit, plain MHA, bf16
+ * cache only), plus head_dim 64 at 4 (LFM2's 32 over 8, the prefill body's h64 leg). */
+static const RadConstraint cAttnDecodeH256G4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeH256G4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH256G4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnPrefillH256G4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH64G4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 64), C_EQ("gqa", 4), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnPrefillH64G4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 64), C_EQ("gqa", 4), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH256G1Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 1), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
 static const RadConstraint cAttnDecodeH256Gqa2I8[] = {
     C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
@@ -1211,6 +1279,20 @@ R3D_WIN_C(cWinH256G2I8, 256, 2, "i8", 0)
 R3D_WIN_C(cWinH512G8Bf16, 512, 8, "bf16", 0)
 R3D_WIN_C(cWinH512G8I8, 512, 8, "i8", 0)
 #undef R3D_WIN_C
+/* attn_qrow_h128_gqa8_*: libhalo's cAttnQrowH128G8* -- head_dim 128 at 8 queries per kv head under
+ * attn_paged_qrow: the gqa-4 decode kernel above with each kv head mapped onto two query groups
+ * (HaloArgs::kv_rep = 2), so q_len * 4 <= 64 bounds it where gqa 8's own decode (q_len <= 8) stops
+ * at 8. The 31B's DFlash drafter: 64 heads over 8 kv heads, sliding layers over 2048 and a full
+ * non-causal one, at a block of 16. It outranks the windowed qrow rows (R3D_PRIO_ONLY) in its
+ * band, as attn_paged's does, since it takes 0.26-0.71 of their time there. */
+static const RadConstraint cAttnQrowH128G8Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnQrowH128G8I8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
 /* attn_paged_qrow_tree: the window rows' geometry, causal only (a tree mask is defined on a causal
  * row) and one verify block at most (q_len * gqa <= 64). */
 static const RadConstraint cWinTreeH256G2Bf16[] = {
@@ -1273,9 +1355,46 @@ static const RadConstraint cAttnDecodeGhqH256G8I8[] = {
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
-static const RadConstraint cAttnDecodeGqH256G12I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+/* The 4-token-page lattice (bs4), the QSA indexer's block size: gqa 6 (Qwen3.8-Flash-Next's TP4
+ * leg), gqa 4 (libr4d's geometry ported here and to libhalo), the gate_quant companions of #870's
+ * gqa8 bs4 pair and #860's gqa12 bs4 pair (their plain and ghq rows are those PRs'; #888's gqa12
+ * i4r/i6r rows are another worker's), and the gate_quant companion of the block-16 gqa8 int8
+ * pair. `q_len <= 64 / gqa` is the decode verify width. The G8Bs4 and G12 gq pairs duplicate
+ * #870's and #860's additions verbatim -- on rebase, keep one copy. */
+static const RadConstraint cAttnPrefillH256G6Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnPrefillH256G6Bs4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH256G6Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeH256G6Bs4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeGqH256G6Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnDecodeGqH256G6Bs4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnDecodeGqH256G8Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnDecodeGqH256G8Bs4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 static const RadConstraint cAttnDecodeGqH256G12Bf16[] = {
@@ -1300,24 +1419,109 @@ static const RadConstraint cAttnDecodeH256G8Bs4Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
-static const RadConstraint cAttnDecodeGqH256G8Bs4I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
+static const RadConstraint cAttnDecodeGqH256G12I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+/* The gate_quant companion of the block-16 gqa8 int8 pair (libhalo's cAttnDecodeGqH256G8I8). */
+static const RadConstraint cAttnDecodeGqH256G8I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
-static const RadConstraint cAttnDecodeGqH256G8Bs4Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+/* gqa 4 over a 4-token page: libr4d's geometry ported here and to libhalo (its rows say
+ * q_len <= 16, 64 / 4). */
+static const RadConstraint cAttnPrefillH256G4Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnPrefillH256G4Bs4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH256G4Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeH256G4Bs4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeGqH256G4Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
+static const RadConstraint cAttnDecodeGqH256G4Bs4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+/* The gate_quant rows over libr4d's rotated int4 / int6 caches (kv-cache-dtype i4r, i6r;
+ * abi/rad_kv_i4r.h), at the QSA layers' ratios on 4-token pages -- libr4d's
+ * cAttnDecodeGqH256G{4,6,8}Bs4{I4r,I6r} and cAttnDecodeGqH256G12{I4r,I6r} bands, verbatim (the
+ * decode bound q_len * gqa <= 64: 16 at gqa 4, 10 at 6, 8 at 8, 5 at 12). The plain and ghq rows
+ * over the same caches are #862's and #872's / #888's; these are the E4M3-code rows beside them. */
+static const RadConstraint cAttnDecodeGqH256G4Bs4I4r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnDecodeGqH256G4Bs4I6r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnDecodeGqH256G6Bs4I4r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnDecodeGqH256G6Bs4I6r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnDecodeGqH256G8Bs4I4r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnDecodeGqH256G8Bs4I6r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnDecodeGqH256G12I4r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnDecodeGqH256G12I6r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+/* The native h128 kernel splits its waves by a shift over {1, 2, 4, 8} and its shim refuses every
+ * other gqa (RAD_E_SHAPE), so the band must not claim a ratio the kernel cannot serve: at the
+ * decode and prefill priorities these rows tie with the ported gqa-7 and gqa-16 rows, and a tie
+ * goes to the row declared first (core/plugin/select.cpp) -- these are declared first, so an
+ * unbounded gqa band wins the tie and the step dies at issue (Nemotron-H's 32 over 2 bf16 prefill
+ * did). C_LE 8 is the tightest band the constraint language allows on an int parameter (a C_IN
+ * list matches nothing on one, as at cMoeGemmW4nl); it leaves gqa 3, 5, 6 and 7 inside, which the
+ * kernel also refuses -- a pre-existing gap no arch hits. The i8 cache has no native generic row
+ * to tie with, and no fp8 gqa-16 row exists, so neither dtype is banded here. */
 static const RadConstraint cAttnBf16Decode[]  = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-                                                  C_EQ("head_dim", 128), C_LE("q_len", 16) };
+                                                  C_EQ("head_dim", 128), C_LE("q_len", 16),
+                                                  C_LE("gqa", 8) };
 static const RadConstraint cAttnPrefillH128G8Wmma[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"), C_EQ("head_dim", 128),
     C_EQ("gqa", 8), C_EQ("block_size", 16), C_EQ("window", 0), C_EQ("causal", 1), C_GE("q_len", 64),
 };
 static const RadConstraint cAttnBf16Prefill[] = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-                                                  C_EQ("head_dim", 128), C_GE("q_len", 17) };
+                                                  C_EQ("head_dim", 128), C_GE("q_len", 17),
+                                                  C_LE("gqa", 8) };
 static const RadConstraint cAttnFp8Decode[]   = { C_IN("q_dtype", "bf16"),
                                                   C_IN("kv_dtype", "fp8_e4m3"),
                                                   C_EQ("head_dim", 128), C_LE("q_len", 16) };
@@ -1446,6 +1650,9 @@ static const RadConstraint cAttnDenseH512G8[] = {
 static const RadConstraint cAttnDenseH384[] = {
     C_EQ("head_dim", 384), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
+/* The dense lattice's remaining (head_dim, gqa) pairs, halo_attn_dense_bf16.hip's and
+ * halo_attn_gen.hip's wide kernel's (wave 2's port of libhalo's table; the kernels are the same
+ * units libr3d already compiles for the h80/h128/h384 rows). */
 static const RadConstraint cAttnDenseH512[] = {
     C_EQ("head_dim", 512), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
@@ -1821,6 +2028,12 @@ int halo_rad_ar_rmsnorm_quant_i8_4rank(const RadArgs*, RadStream);
 
 extern "C" int r3d_fuse_ar_rmsnorm_quant_fp8(const RadParam*, int, uint64_t, int, RadFuseStep*);
 extern "C" int r3d_fuse_ar_gather_hc_write(const RadParam*, int, uint64_t, int, RadFuseStep*);
+/* Wave-2 batch 11: the gate_quant_fp8 row's `replaces` hook -- kernelcommon's shared
+ * rad_gpu_fuse.h hook, instantiated for r3d by r3d_fuse.cpp (its RAD_FUSE_AR_ONLY gate went 1 -> 0
+ * for this; the AR hooks sit outside that gate and stay). */
+extern "C" int r3d_fuse_gate_quant_fp8(const RadParam*, int, uint64_t, int, RadFuseStep*);
+/* The row's entry (libhalo/halo_fused_quant_fp8.hip's gate section). */
+extern "C" int halo_rad_gate_quant_fp8(const RadArgs*, RadStream);
 
 /* Compact row-definition macros (100% identical RadKernelInfo expansion). */
 #define D_0 "any payload -- the bytes are moved, never summed, so the (u32 id, f32 logit) pairs the vocab-parallel sampler gathers survive intact"
@@ -2039,6 +2252,21 @@ ROW_DEV_NOTUNE("quant_act_fp8_bf16", "quant_act_fp8", "quant",
     "bf16 in, fp8_e4m3 codes, f32 scales",
     R3D_PRIO_ONLY, cQuantFp8, r3d_rad_quant_act_fp8, nullptr, nullptr, nullptr, r3d_shape_quant_act_fp8),
 
+
+/* libhalo's gate_quant_fp8 (rule 1; libhalo/halo_fused_quant_fp8.hip's gate section). Prose and
+ * band verbatim from halo_rows.cpp:4334: the constraint is libhalo's
+ * cQuantActFp8, whose content r3d's cQuantFp8 already is (dtype bf16, group R3D_FP8_BLOCK, n a
+ * multiple of 4), so that array is reused; priority libhalo's HALO_PRIO_ONLY is r3d's
+ * R3D_PRIO_ONLY. The row carries the shape hook (r3d_shape_gate_quant_fp8, the shared
+ * kernelcommon description hand-written in r3d_shapes.cpp) and the `replaces` fuse hook
+ * (r3d_fuse_gate_quant_fp8, kernelcommon's rad_gpu_fuse.h) as libhalo's does. No layout hooks
+ * (the row has none) -> the entry reads the operands flat. The entry and fuse declarations live
+ * beside the AR fuse externs above. */
+ROW_DEV_NOTUNE("gate_quant_fp8", "gate_quant_fp8", "quant",
+    "an elementwise gated product and the fp8 activation quantiser in one pass, with the gate in its own operand: a gated attention's gate is a column slice of the [q|gate] projection and cannot be packed beside the attention output it scales",
+    "n a multiple of 4; gate and x are both [M][n] and may have different pitches; no reduction across the row, so no barrier; group 128; strides in elements",
+    "bf16 in, E4M3 out with an f32 scale per (row, 128 columns) and an optional bf16 out; the codes are taken over the BF16-ROUNDED product",
+    R3D_PRIO_ONLY, cQuantFp8, halo_rad_gate_quant_fp8, nullptr, nullptr, nullptr, r3d_shape_gate_quant_fp8, nullptr, r3d_fuse_gate_quant_fp8),
 ROW_DEV_NOTUNE("quant_act_i8g_bf16", "quant_act_i8g", "quant",
     "symmetric per-(row, group) int8: scale = amax / 127, 1 for an all-zero group, ties to even",
     "group 128; n a multiple of 4; a wave covers four columns a lane, so a lane's codes are one dword and a wave's are 128 contiguous bytes",
@@ -2862,6 +3090,21 @@ ROW_DEV_NOTUNE("attn_qrow_tree_h256_gqa2_bf16kv", "attn_paged_qrow_tree", "attn"
     "bf16 query (any row pitch), bf16 kv cache, i32 spec_parent, bf16 out, f32 partials",
     R3D_PRIO_ONLY, cWinTreeH256G2Bf16, r3dh_rad_attn_window_tree_h256_gqa2_bf16, r3dh_rad_attn_window_h256_scratch, nullptr, nullptr, r3d_shape_attn_paged_tree),
 
+
+/* Head_dim 128 at gqa 8 under attn_paged_qrow (cAttnQrowH128G8Bf16 says why): the gqa-4 decode
+ * kernel with each kv head mapped onto two query groups, q at its own row pitch -- libhalo's
+ * halo_rad_attn_qrow_h128_gqa8_* (halo_attn_paged_h128_gqa4.hip). */
+ROW_DEV_NOTUNE("attn_qrow_h128_gqa8_bf16kv", "attn_paged_qrow", "attn",
+    "paged attention, any window, causal or not, split-KV (draft block); q at any row pitch",
+    "head_dim 128, 8 queries per kv head as two groups of 4 a kv head, paged block 16, q_len <= 16",
+    "bf16 query (any row pitch, a multiple of 4), bf16 kv cache, bf16 out, f16 partials",
+    R3D_PRIO_ATTN_DECODE, cAttnQrowH128G8Bf16, r3d_rad_attn_qrow_h128_gqa8_bf16, r3d_rad_attn_qrow_h128_gqa8_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_qrow_h128_gqa8_i8", "attn_paged_qrow", "attn",
+    "paged attention, any window, causal or not, split-KV (draft block); q at any row pitch",
+    "head_dim 128, 8 queries per kv head as two groups of 4 a kv head, paged block 16, q_len <= 16",
+    "bf16 query (any row pitch, a multiple of 4), i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
+    R3D_PRIO_ATTN_DECODE, cAttnQrowH128G8I8, r3d_rad_attn_qrow_h128_gqa8_i8, r3d_rad_attn_qrow_h128_gqa8_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
 ROW_DEV_NOTUNE("attn_prefill_h256_gqa6_bf16kv", "attn_paged", "attn",
     D_5,
     "head_dim 256, 6 queries per kv head, paged block 16, varlen",
@@ -2906,6 +3149,62 @@ ROW_DEV_NOTUNE("attn_decode_h128_gqa8w_i8", "attn_paged", "attn",
     "head_dim 128, 8 queries per kv head, paged block 16, 1 to 8 query positions, positive window",
     D_3,
     R3D_PRIO_ATTN_DECODE + 5, cAttnDecodeH128G8I8, r3d_rad_attn_decode_h128_gqa8_i8, r3d_rad_attn_decode_h128_gqa8_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+
+/* The h128 lattice remainder (libhalo's gqa-7 and gqa-16 units, halo_attn_paged_h128_gqa7.hip /
+ * _gqa16.hip): the split-KV decode body and the query-tiled prefill body at the two ratios the
+ * generic h128 kernel's wave split (a shift over {1,2,4,8}) does not take -- the decode body is
+ * generic in the ratio (its row mapping divides), the verify width being the body's MAXR over it
+ * (63 at gqa 7, 128 at gqa 16), and the prefill block width 384 / ratio query positions (the gqa
+ * 7 unit runs 21 warps, 7 dividing neither 384 nor 64). Nanbeige4.3-33B's 56 over 8 and
+ * Nemotron-H's 32 over 2. */
+ROW_DEV_NOTUNE("attn_decode_h128_gqa7_bf16kv", "attn_paged", "attn",
+    "paged causal attention, split-KV (decode / draft block)",
+    "head_dim 128, 7 queries per kv head, paged block 16, q_len*gqa <= 63, no window",
+    "bf16 query, bf16 kv cache, bf16 out, f32 partials",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH128G7Bf16, r3d_rad_attn_decode_h128_gqa7_bf16, r3d_rad_attn_decode_h128_gqa7_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_decode_h128_gqa7_i8", "attn_paged", "attn",
+    "paged causal attention, split-KV (decode / draft block)",
+    "head_dim 128, 7 queries per kv head, paged block 16, q_len*gqa <= 63, no window",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f32 partials",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH128G7I8, r3d_rad_attn_decode_h128_gqa7_i8, r3d_rad_attn_decode_h128_gqa7_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+ROW_DEV_NOTUNE("attn_decode_h128_gqa16_bf16kv", "attn_paged", "attn",
+    "paged causal attention, split-KV (decode / draft block)",
+    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
+    "bf16 query, bf16 kv cache, bf16 out, f32 partials",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH128G16Bf16, r3d_rad_attn_decode_h128_gqa16_bf16, r3d_rad_attn_decode_h128_gqa16_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_decode_h128_gqa16_i8", "attn_paged", "attn",
+    "paged causal attention, split-KV (decode / draft block)",
+    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f32 partials",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH128G16I8, r3d_rad_attn_decode_h128_gqa16_i8, r3d_rad_attn_decode_h128_gqa16_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa7_bf16kv", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 128, 7 queries per kv head, paged block 16, varlen",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH128G7Bf16, r3d_rad_attn_prefill_h128_gqa7_bf16, r3d_rad_attn_prefill_h128_gqa7_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa7_i8", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 128, 7 queries per kv head, paged block 16, varlen",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH128G7I8, r3d_rad_attn_prefill_h128_gqa7_i8, r3d_rad_attn_prefill_h128_gqa7_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa16_bf16kv", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 128, 16 queries per kv head, paged block 16, varlen",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH128G16Bf16, r3d_rad_attn_prefill_h128_gqa16_bf16, r3d_rad_attn_prefill_h128_gqa16_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa16_i8", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 128, 16 queries per kv head, paged block 16, varlen",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH128G16I8, r3d_rad_attn_prefill_h128_gqa16_i8, r3d_rad_attn_prefill_h128_gqa16_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
 
 
 ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa6_bs4_i4r", "attn_paged_gate_had_quant", "attn",
@@ -3024,6 +3323,239 @@ ROW_DEV_NOTUNE("qsa_score_bf16", "qsa_score", "attn",
     "n a multiple of 32 up to 256, at most 8 heads, any block count and any M",
     "bf16 queries and block keys, an i32 page-id table, f32 scores; a negative table entry scores -inf and not zero",
     R3D_PRIO_ONLY, cQsaScore, halo_rad_qsa_score, nullptr, nullptr, nullptr, r3d_shape_qsa_score),
+/* ---- The 4-token-page lattice (bs4): gqa 6 and 4, plain, ghq and gate_quant; the gate_quant
+ * companions of #870's gqa8 bs4 pair and #860's gqa12 bs4 pair; and the gate_quant companion of
+ * the block-16 gqa8 int8 pair. ---- */
+ROW_DEV_NOTUNE("attn_decode_h256_gqa6_bs4_i8", "attn_paged", "attn",
+    "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+    "head_dim 256, 6 queries per kv head, paged block 4, q_len*gqa <= 64 (q_len <= 10), no window",
+    D_3,
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G6Bs4I8, r3d_rad_attn_decode_h256_gqa6_bs4_i8, r3d_rad_attn_decode_h256_gqa6_bs4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+ROW_DEV_NOTUNE("attn_decode_h256_gqa6_bs4_bf16kv", "attn_paged", "attn",
+    "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+    "head_dim 256, 6 queries per kv head, paged block 4, q_len*gqa <= 64 (q_len <= 10), no window",
+    D_7,
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G6Bs4Bf16, r3d_rad_attn_decode_h256_gqa6_bs4_bf16, r3d_rad_attn_decode_h256_gqa6_bs4_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_prefill_h256_gqa6_bs4_i8", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 256, 6 queries per kv head, paged block 4, varlen",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH256G6Bs4I8, r3d_rad_attn_prefill_h256_gqa6_bs4_i8, r3d_rad_attn_prefill_h256_gqa6_bs4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+ROW_DEV_NOTUNE("attn_prefill_h256_gqa6_bs4_bf16kv", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 256, 6 queries per kv head, paged block 4, varlen",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH256G6Bs4Bf16, r3d_rad_attn_prefill_h256_gqa6_bs4_bf16, r3d_rad_attn_prefill_h256_gqa6_bs4_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa6_bs4_i8", "attn_paged_gate_had_quant", "attn",
+    "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
+    "attn_decode_h256_gqa6_bs4_i8's geometry; gate_had_quant_i8g over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G6Bs4I8, r3d_rad_attn_decode_ghq_h256_gqa6_bs4_i8, r3d_rad_attn_decode_ghq_h256_gqa6_bs4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_ghq_i8),
+
+ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa6_bs4_bf16kv", "attn_paged_gate_had_quant", "attn",
+    "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
+    "attn_decode_h256_gqa6_bs4_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G6Bs4Bf16, r3d_rad_attn_decode_ghq_h256_gqa6_bs4_bf16, r3d_rad_attn_decode_ghq_h256_gqa6_bs4_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged_ghq_bf16),
+
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa6_bs4_i8", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa6_bs4_i8's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G6Bs4I8, r3d_rad_attn_decode_gq_h256_gqa6_bs4_i8, r3d_rad_attn_decode_h256_gqa6_bs4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa6_bs4_bf16kv", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa6_bs4_bf16kv's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, bf16 kv cache, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G6Bs4Bf16, r3d_rad_attn_decode_gq_h256_gqa6_bs4_bf16, r3d_rad_attn_decode_h256_gqa6_bs4_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+ROW_DEV_NOTUNE("attn_decode_h256_gqa4_bs4_i8", "attn_paged", "attn",
+    "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+    "head_dim 256, 4 queries per kv head, paged block 4, q_len*gqa <= 64 (q_len <= 16), no window",
+    D_3,
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G4Bs4I8, r3d_rad_attn_decode_h256_gqa4_bs4_i8, r3d_rad_attn_decode_h256_gqa4_bs4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+ROW_DEV_NOTUNE("attn_decode_h256_gqa4_bs4_bf16kv", "attn_paged", "attn",
+    "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+    "head_dim 256, 4 queries per kv head, paged block 4, q_len*gqa <= 64 (q_len <= 16), no window",
+    D_7,
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G4Bs4Bf16, r3d_rad_attn_decode_h256_gqa4_bs4_bf16, r3d_rad_attn_decode_h256_gqa4_bs4_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_prefill_h256_gqa4_bs4_i8", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 256, 4 queries per kv head, paged block 4, varlen",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH256G4Bs4I8, r3d_rad_attn_prefill_h256_gqa4_bs4_i8, r3d_rad_attn_prefill_h256_gqa4_bs4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+ROW_DEV_NOTUNE("attn_prefill_h256_gqa4_bs4_bf16kv", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 256, 4 queries per kv head, paged block 4, varlen",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH256G4Bs4Bf16, r3d_rad_attn_prefill_h256_gqa4_bs4_bf16, r3d_rad_attn_prefill_h256_gqa4_bs4_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+/* The block-16 companions of the gqa-4 bs4 pair above, plus the two geometries no r3d row took
+ * before: head_dim 256 at 1 query per kv head (libr4d's gqa-1 unit, plain MHA -- decompressed
+ * MLA prefill's plain form on the card) and head_dim 64 at 4 (LFM2's 32 over 8, the prefill
+ * body's h64 leg; the split-KV decode has no 64-wide form, so no decode row). libhalo's
+ * halo_attn_paged_h256_gqa4.hip unit and libr4d's r4d_attn_paged_h256_gqa1.hip. */
+ROW_DEV_NOTUNE("attn_decode_h256_gqa4_bf16kv", "attn_paged", "attn",
+    "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+    "head_dim 256, 4 queries per kv head, paged block 16, q_len*gqa <= 64 (q_len <= 16), no window",
+    "bf16 query, bf16 kv cache, bf16 out, f32 partials",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G4Bf16, r3d_rad_attn_decode_h256_gqa4_bf16, r3d_rad_attn_decode_h256_gqa4_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_decode_h256_gqa4_i8", "attn_paged", "attn",
+    "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+    "head_dim 256, 4 queries per kv head, paged block 16, q_len*gqa <= 64 (q_len <= 16), no window",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f32 partials",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G4I8, r3d_rad_attn_decode_h256_gqa4_i8, r3d_rad_attn_decode_h256_gqa4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+ROW_DEV_NOTUNE("attn_prefill_h256_gqa4_bf16kv", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 256, 4 queries per kv head, paged block 16, varlen",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH256G4Bf16, r3d_rad_attn_prefill_h256_gqa4_bf16, r3d_rad_attn_prefill_h256_gqa4_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_prefill_h256_gqa4_i8", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 256, 4 queries per kv head, paged block 16, varlen",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH256G4I8, r3d_rad_attn_prefill_h256_gqa4_i8, r3d_rad_attn_prefill_h256_gqa4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+ROW_DEV_NOTUNE("attn_prefill_h64_gqa4_bf16kv", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 64, 4 queries per kv head, paged block 16, varlen",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH64G4Bf16, r3d_rad_attn_prefill_h64_gqa4_bf16, r3d_rad_attn_prefill_h64_gqa4_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_prefill_h64_gqa4_i8", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 64, 4 queries per kv head, paged block 16, varlen",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH64G4I8, r3d_rad_attn_prefill_h64_gqa4_i8, r3d_rad_attn_prefill_h64_gqa4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+ROW_DEV_NOTUNE("attn_prefill_h256_gqa1_bf16kv", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 256, 1 query per kv head (MHA), paged block 16, varlen",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH256G1Bf16, r3d_rad_attn_prefill_h256_gqa1_bf16, r3d_rad_attn_prefill_h256_gqa1_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa4_bs4_i8", "attn_paged_gate_had_quant", "attn",
+    "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
+    "attn_decode_h256_gqa4_bs4_i8's geometry; gate_had_quant_i8g over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G4Bs4I8, r3d_rad_attn_decode_ghq_h256_gqa4_bs4_i8, r3d_rad_attn_decode_ghq_h256_gqa4_bs4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_ghq_i8),
+
+ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa4_bs4_bf16kv", "attn_paged_gate_had_quant", "attn",
+    "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
+    "attn_decode_gq_h256_gqa4_bs4_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G4Bs4Bf16, r3d_rad_attn_decode_ghq_h256_gqa4_bs4_bf16, r3d_rad_attn_decode_ghq_h256_gqa4_bs4_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged_ghq_bf16),
+
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa4_bs4_i8", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa4_bs4_i8's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G4Bs4I8, r3d_rad_attn_decode_gq_h256_gqa4_bs4_i8, r3d_rad_attn_decode_h256_gqa4_bs4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa4_bs4_bf16kv", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa4_bs4_bf16kv's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, bf16 kv cache, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G4Bs4Bf16, r3d_rad_attn_decode_gq_h256_gqa4_bs4_bf16, r3d_rad_attn_decode_h256_gqa4_bs4_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+/* The gate_quant companions: #870's gqa8 bs4 pair and #860's gqa12 bs4 pair carry the plain and
+ * ghq rows; these are the E4M3-code rows beside them, and the companion of the block-16 gqa8 int8
+ * pair. The gq rows name the plain row's geometry in `shape` even where the plain row is a PR's:
+ * after those merge, the reference is whole. */
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa8_bs4_i8", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa8_bs4_i8's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G8Bs4I8, r3d_rad_attn_decode_gq_h256_gqa8_bs4_i8, r3d_rad_attn_decode_gq_h256_gqa8_bs4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa8_bs4_bf16kv", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa8_bs4_bf16kv's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, bf16 kv cache, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G8Bs4Bf16, r3d_rad_attn_decode_gq_h256_gqa8_bs4_bf16, r3d_rad_attn_decode_gq_h256_gqa8_bs4_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa12_i8", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa12_i8's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G12I8, r3d_rad_attn_decode_gq_h256_gqa12_i8, r3d_rad_attn_decode_gq_h256_gqa12_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa12_bf16kv", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa12_bf16kv's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, bf16 kv cache, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G12Bf16, r3d_rad_attn_decode_gq_h256_gqa12_bf16, r3d_rad_attn_decode_gq_h256_gqa12_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa8_i8", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa8_i8's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G8I8, r3d_rad_attn_decode_gq_h256_gqa8_i8, r3d_rad_attn_decode_h256_gqa8_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+/* The gate_quant rows over libr4d's rotated int4 / int6 caches (rule-2 rows; the halo half lands
+ * in the companion branch at close-out). The plain and ghq rows over the same caches -- the rows
+ * whose geometry these name -- are #862's, #872's and #888's; the launches instantiate the same
+ * rotated decode body this branch carries from that stack (assumes #862->#872 kernel body --
+ * rebase on upstream merge). Only the default rotation (K and V) is served; the entries refuse an
+ * ablation setting. */
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa4_bs4_i4r", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa4_bs4_i4r's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query (rotated at load), i4r kv cache (4-bit K and V rotated, one f16 scale each per token and head), the merged row un-rotated before the gate, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G4Bs4I4r, r3d_rad_attn_decode_gq_h256_gqa4_bs4_i4r, r3d_rad_attn_decode_gq_h256_gqa4_bs4_i4r_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa4_bs4_i6r", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa4_bs4_i6r's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query (rotated at load), i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head), the merged row un-rotated before the gate, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G4Bs4I6r, r3d_rad_attn_decode_gq_h256_gqa4_bs4_i6r, r3d_rad_attn_decode_gq_h256_gqa4_bs4_i6r_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa6_bs4_i4r", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa6_bs4_i4r's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query (rotated at load), i4r kv cache (4-bit K and V rotated, one f16 scale each per token and head), the merged row un-rotated before the gate, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G6Bs4I4r, r3d_rad_attn_decode_gq_h256_gqa6_bs4_i4r, r3d_rad_attn_decode_gq_h256_gqa6_bs4_i4r_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa6_bs4_i6r", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa6_bs4_i6r's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query (rotated at load), i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head), the merged row un-rotated before the gate, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G6Bs4I6r, r3d_rad_attn_decode_gq_h256_gqa6_bs4_i6r, r3d_rad_attn_decode_gq_h256_gqa6_bs4_i6r_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa8_bs4_i4r", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa8_bs4_i4r's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query (rotated at load), i4r kv cache (4-bit K and V rotated, one f16 scale each per token and head), the merged row un-rotated before the gate, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G8Bs4I4r, r3d_rad_attn_decode_gq_h256_gqa8_bs4_i4r, r3d_rad_attn_decode_gq_h256_gqa8_bs4_i4r_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa8_bs4_i6r", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa8_bs4_i6r's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query (rotated at load), i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head), the merged row un-rotated before the gate, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G8Bs4I6r, r3d_rad_attn_decode_gq_h256_gqa8_bs4_i6r, r3d_rad_attn_decode_gq_h256_gqa8_bs4_i6r_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa12_i4r", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa12_i4r's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query (rotated at load), i4r kv cache (4-bit K and V rotated, one f16 scale each per token and head), the merged row un-rotated before the gate, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G12I4r, r3d_rad_attn_decode_gq_h256_gqa12_i4r, r3d_rad_attn_decode_gq_h256_gqa12_i4r_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
+
+ROW_DEV_NOTUNE("attn_decode_gq_h256_gqa12_i6r", "attn_paged_gate_quant", "attn",
+    "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+    "attn_decode_h256_gqa12_i6r's geometry; gate_quant_fp8 over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query (rotated at load), i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head), the merged row un-rotated before the gate, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G12I6r, r3d_rad_attn_decode_gq_h256_gqa12_i6r, r3d_rad_attn_decode_gq_h256_gqa12_i6r_scratch, nullptr, nullptr, r3d_shape_attn_paged_gate_quant),
 
 ROW_DEV_NOTUNE("mla_project_bf16", "mla_project", "attn",
     "per-head absorbed MLA projections",
@@ -3641,6 +4173,11 @@ extern "C" int rad_kernel_chain(int i) {
         /* the rotated caches' stores, plain and folded into the prologue (r3d_kv_store_i4r.hip) */
         "kv_store_i4r", "kv_store_i6r",
         "qk_norm_rope_gate_kv_store_i4r", "qk_norm_rope_gate_kv_store_i6r",
+        "attn_decode_h256_gqa6_bs4_bf16kv", "attn_decode_h256_gqa6_bs4_i8",
+        "attn_decode_h256_gqa4_bs4_bf16kv", "attn_decode_h256_gqa4_bs4_i8",
+        /* the block-16 gqa 4 pair (libhalo chains them too; its list does not take the gqa 7
+         * and 16 decode rows, so neither does this one) */
+        "attn_decode_h256_gqa4_bf16kv", "attn_decode_h256_gqa4_i8",
         "attn_decode_h128_gqa4_bf16kv", "attn_decode_h128_gqa4_i8",
         "attn_qrow_decode_h256_gqa2_bf16kv", "attn_qrow_decode_h256_gqa2_i8",
         /* the h512 qrow window at row counts <= 64 (r3dh_attn_window.hip) */

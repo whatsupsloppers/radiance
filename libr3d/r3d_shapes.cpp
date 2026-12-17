@@ -514,6 +514,33 @@ int r3d_shape_gated_had_quant_fp8(const RadParam* p, int n_p, int operand, RadOp
     R3D_PICK(list);
 }
 
+/* gate_quant_fp8 (libhalo/halo_fused_quant_fp8.hip's gate section): the shared kernelcommon description
+ * (rad_gpu_shapes.h's shape_gate_quant_fp8, non-r4d branch) hand-written here, as the other quant
+ * hooks of this file are -- r3d_shapes.cpp includes the header without RAD_SHAPES_PFX, so only
+ * the common branch exports. Operands: [0] gate [1] x [2] q [3] scale [4] out_bf16?. */
+int r3d_shape_gate_quant_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0);
+    const int64_t n = gi(p, n_p, "n", 0);
+    const int64_t g = gi(p, n_p, "group", R3D_FP8_BLOCK);
+    const uint32_t D = act_dt(p, n_p);
+    /* 128, or IQ8R's 256 for the rotated form (r3dh_args.h's R3DH_I8_GROUP_WIDE). */
+    if (g != R3D_FP8_BLOCK && g != 256) return RAD_E_UNSUPPORTED;
+    const int64_t xg = gi(p, n_p, "x_groups", 1);
+    if (xg < 1 || n % xg != 0 || (xg > 1 && (n / xg) % g != 0)) return RAD_E_UNSUPPORTED;
+    /* A row is a (token, head) pair: `M` is tokens * n_head and `n` is head_dim, so the gate is a
+     * fixed stride inside the [q|gate] projection and the scale plane lands where the out
+     * projection reads it. In the engine the gate is a column slice; described flat. With
+     * x_groups > 1, x holds x_groups stacked [M, n/x_groups] planes from parallel group GEMMs. */
+    const RadOpdDesc l[] = {
+        opd(D, M, n),
+        opd(D, xg * M, n / xg),
+        opd((uint32_t)RAD_F8E4M3, M, n),
+        opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
+        opd(D, M, n),
+    };
+    R3D_PICK(l);
+}
+
 /* The column fp8: x [M, n], y [M, n] E4M3, scale [n] (one per column). */
 int r3d_shape_quant_cols_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
@@ -885,7 +912,15 @@ int r3d_shape_attn_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
 
     const RadOpdDesc list[] = {
         opd(Q,  S * M, nh, hd),                                 /* q */
-        opd(KV, max_blocks, kvh, bs, 2 * hd),                   /* kv_cache */
+        /* an int8 cache's row is 2 * head_dim + 4 (K codes, V codes, an f16 scale each), as
+         * r3d_shape_attn_paged_i8 declares it; a rotated i4r / i6r cache's row is rad_kvr_row_bytes'
+         * (abi/rad_kv_i4r.h): head_dim + 4 and 1.5 head_dim + 4 -- K's and V's codes packed, the
+         * two f16 scales at the end (the gate_quant rows over those caches reach this hook through
+         * their delegation of operands 0..7) */
+        opd(KV, max_blocks, kvh, bs,
+            kv == (uint32_t)RAD_I8  ? 2 * hd + 4
+          : kv == (uint32_t)RAD_I4R ? hd + 4
+          : kv == (uint32_t)RAD_I6R ? hd * 3 / 2 + 4 : 2 * hd), /* kv_cache */
         opd_idx(S, max_blocks, -1, 0, max_blocks),              /* block_table: indexes blocks,
                                                                    may repeat -- a page table */
         opd_idx(S, 0, ctx),                                     /* seqused: a constant, not a draw */
@@ -1022,7 +1057,8 @@ int r3d_shape_attn_paged_ghq_i8(const RadParam* p, int n_p, int operand, RadOpdD
     };
     R3D_PICK(list);
 }
-/* The same over a bf16 cache (the gqa 12 bf16kv ghq entry): a token's row is 2 * head_dim elements
+/* The same over a bf16 cache (the gqa 8 page-4 bf16kv ghq entry; #860 adds the same for gqa 12;
+ * the gqa 6 and 4 page-4 bf16kv ghq entries take it too): a token's row is 2 * head_dim elements
  * in the activation dtype, as r3d_shape_attn_paged_tree's. */
 int r3d_shape_attn_paged_ghq_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M   = gi(p, n_p, "q_len", 0);
@@ -1051,6 +1087,29 @@ int r3d_shape_attn_paged_ghq_bf16(const RadParam* p, int n_p, int operand, RadOp
         opd(Q,  S * M, nh, hd),                                 /* gate */
         opd((uint32_t)RAD_I8, S * M, nh, hd),                   /* q8 */
         opd((uint32_t)RAD_F32, S * M, nh, ng)                   /* q8_scale */
+    };
+    R3D_PICK(list);
+}
+/* attn_paged_gate_quant -- attn_paged's operands, then gate_quant_fp8's gate, codes and scales,
+ * flat as gate_quant_fp8 describes them: one row per (token, head) pair, `head_dim` columns. The
+ * shared kernelcommon description (rad_gpu_shapes.h's shape_attn_paged_gate_quant) over libr3d's
+ * attn_paged operands 0..7 and this plugin's group symbol; the codes are E4M3, the gate_quant
+ * domain (the int8-coded form is gate_had_quant's, described by the ghq hooks above). */
+int r3d_shape_attn_paged_gate_quant(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand < 8) return r3d_shape_attn_paged(p, n_p, operand, out);
+    const int64_t q_len = gi(p, n_p, "q_len", 0);
+    const int64_t hd    = gi(p, n_p, "head_dim", 0);
+    const int64_t nh    = gi(p, n_p, "n_head", 0);
+    const int64_t g     = gi(p, n_p, "group", R3D_FP8_BLOCK);
+    if (q_len <= 0 || hd <= 0 || nh <= 0 || g != R3D_FP8_BLOCK) return RAD_E_UNSUPPORTED;
+    const uint32_t Q = act_dt(p, n_p);
+    const int64_t  M = q_len * nh;
+    const RadOpdDesc list[] = {
+        opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
+        opd_none(),
+        opd(Q, M, hd),                                          /* gate */
+        opd((uint32_t)RAD_F8E4M3, M, hd),                       /* q8 */
+        opd((uint32_t)RAD_F32, M, scale_groups(hd, g))          /* q8_scale */
     };
     R3D_PICK(list);
 }
