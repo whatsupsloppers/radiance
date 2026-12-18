@@ -35,6 +35,7 @@
 #include "kvstream/plan.h"
 #include "mm/media.h"
 #include "runtime/arena.h"
+#include "runtime/gputail.h"
 #include "runtime/kvbind.h"
 #include "runtime/tail.h"
 #include "runtime/xprefetch.h"
@@ -3947,6 +3948,39 @@ int Engine::start() {
                 const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
                 if (n > 0) r->ctx.ct_open(lo, hi, n);
             }
+    }
+    /* Off-rank GPU expert tail (core/runtime/gputail.h): attaches behind ExpertTail whenever a
+     * rank placed routed experts on Tier::PeerVRAM. Must open cleanly before the first step so
+     * rank GEMMs never dereference a peer-VRAM pointer. */
+    {
+        const char* chk_env = getenv("RADIANCE_GPU_TAIL_CHECK");
+        const bool gt_check = chk_env && atoi(chk_env) > 0;
+        for (auto& r : ranks_) {
+            if (r->tail_device < 0 || r->plan.totals.bytes[(int)Tier::PeerVRAM] <= 0) continue;
+            RAD_TRY(rad_dev_set(r->device));
+            GpuTailConfig gc{};
+            gc.rank           = r->index;
+            gc.world_size     = cfg_.tp;
+            gc.owner          = owner_;
+            gc.model_name     = cfg_.served_model_name;
+            gc.rank_device    = r->device;
+            gc.tail_device    = r->tail_device;
+            gc.rank_stream    = r->ctx.stream();
+            gc.program        = &r->program;
+            gc.plan           = &r->plan;
+            gc.mover          = &r->mover;
+            gc.base_registry  = reg_.get();
+            gc.plugin_options = plugin_options_;
+            gc.check          = gt_check;
+            std::unique_ptr<ExpertTail> tail = make_gpu_tail(gc);
+            if (!tail) {
+                RAD_ERR("rank %d: gpu tail on card %d failed to open while %s of experts are "
+                        "placed on Tier::PeerVRAM", r->index, r->tail_device,
+                        humanb(r->plan.totals.bytes[(int)Tier::PeerVRAM]).c_str());
+                return RAD_E_DEVICE;
+            }
+            r->ctx.tail_attach(std::move(tail));
+        }
     }
     (void)rad_dev_set(ranks_[0]->device);
 
