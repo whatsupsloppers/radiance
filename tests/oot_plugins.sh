@@ -38,7 +38,9 @@ CCXX=""
 # code compiled at other flags.
 [ -n "$BT" ] && CCXX="$CCXX -DCMAKE_BUILD_TYPE=$BT"
 GEN=${CMAKE_GENERATOR:-Ninja}
-J=${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc 2>/dev/null || echo 4)}
+# Not plain nproc: GNU nproc honours OMP_NUM_THREADS and OMP_THREAD_LIMIT, which the test's own
+# environment sets (4, RAD_TEST_OMP_ENV), and that would build every library four jobs wide.
+J=${CMAKE_BUILD_PARALLEL_LEVEL:-$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null || echo 4)}
 
 rm -rf "$W"
 mkdir -p "$W/b" "$W/logs"
@@ -135,26 +137,30 @@ for d in $dirs; do
 done
 
 # OOT_JOBS of the small ones at a time (default half the build's width, at most 16: a plugin's
-# compile holds about half a GiB), two compile jobs each; installed one after another, in order.
+# compile holds about half a GiB), two compile jobs each. A rolling pool: the next starts as soon as
+# any finishes, so one slow plugin does not idle the others' slots. Each build leaves a .done
+# marker (and a .built one if it succeeded); POSIX sh has no `wait -n`, so the pool counts markers.
+# They are installed one after another, in order, once all are built.
 PJ=${OOT_JOBS:-$((J / 2))}
 [ "$PJ" -gt 16 ] && PJ=16
 [ "$PJ" -lt 1 ] && PJ=1
 # shellcheck disable=SC2086
 set -- $small
 say "building $# architectures and bundled plugins against the installed package, $PJ at a time"
-while [ $# -gt 0 ]; do
-  batch=""; nb=0
-  while [ $# -gt 0 ] && [ "$nb" -lt "$PJ" ]; do
-    batch="$batch $1"; nb=$((nb + 1))
-    ( build_one "$1" 2 && : > "$W/logs/$(basename "$1").built" ) &
-    shift
-  done
-  wait
-  for d in $batch; do
-    [ -f "$W/logs/$(basename "$d").built" ] ||
-      fail "$d did not build out of tree (logs: $W/logs/$(basename "$d").*.log)"
-    install_one "$d"
-  done
+done_count() { ls "$W/logs" | grep -c '\.done$' || true; }
+started=0
+for d in "$@"; do
+  while [ $((started - $(done_count))) -ge "$PJ" ]; do sleep 1; done
+  n=$(basename "$d")
+  # The trap marks it done however it ends: run's fail exits the subshell.
+  ( trap ': > "$W/logs/$n.done"' EXIT; build_one "$d" 2 && : > "$W/logs/$n.built" ) &
+  started=$((started + 1))
+done
+wait
+for d in "$@"; do
+  [ -f "$W/logs/$(basename "$d").built" ] ||
+    fail "$d did not build out of tree (logs: $W/logs/$(basename "$d").*.log)"
+  install_one "$d"
 done
 
 for d in $devdirs; do

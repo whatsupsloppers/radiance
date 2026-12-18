@@ -1041,10 +1041,17 @@ endif()
 # its acquire. No card needed; it recompiles the kernels (minutes), hence `slow`.
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(RAD_HIP_FOUND AND Python3_FOUND AND CMAKE_EXPORT_COMPILE_COMMANDS)
+  # It compiles J units at once: the host's cores, at most 24. The same figure is its PROCESSORS,
+  # so a parallel ctest counts those compiles (and runs it alone when -j is smaller).
+  cmake_host_system_information(RESULT rad_audit_j QUERY NUMBER_OF_LOGICAL_CORES)
+  if(NOT rad_audit_j OR rad_audit_j GREATER 24)
+    set(rad_audit_j 24)
+  endif()
   add_test(NAME chain_scalar_audit
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/chain_scalar_audit.py
                    ${CMAKE_BINARY_DIR} ${CMAKE_BINARY_DIR}/chain_scalar_audit --check)
-  set_tests_properties(chain_scalar_audit PROPERTIES LABELS "slow" TIMEOUT 1800)
+  set_tests_properties(chain_scalar_audit PROPERTIES LABELS "slow" TIMEOUT 1800
+                       PROCESSORS ${rad_audit_j} ENVIRONMENT "J=${rad_audit_j}")
 endif()
 
 # ================================================================== libhalo's interface parity

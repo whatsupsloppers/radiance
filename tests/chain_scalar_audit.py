@@ -9,13 +9,20 @@ holds a chained kernel to gfx1201 assembly with the build's own flags (compile_c
 argument segment (s[0:1]), behind its in-kernel acquire (`global_inv` at device or system scope).
 
 --list also lists the kernels that keep it, with their scalar-load counts.
---check exits 1 when a kernel breaks that rule. Without it the kernels that skip the instruction are listed."""
-import json, sys, os, re, shlex, subprocess, concurrent.futures as cf
+--check exits 1 when a kernel breaks that rule. Without it the kernels that skip the instruction are listed.
+A unit's assembly is kept in OUT_DIR and compiled again only when the build's own object for that unit is newer
+(the build rebuilds the object whenever the source, a header or the command changes), or when AUDIT_FLAGS is set.
+--reuse keeps any assembly already there; --fresh compiles every unit."""
+import json, sys, os, re, shlex, subprocess, multiprocessing, concurrent.futures as cf
 
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
 bd, out = os.path.abspath(args[0]), os.path.abspath(args[1])
 check = "--check" in sys.argv
 os.makedirs(out, exist_ok=True)
+# Compile and walk J units at a time: the cores this process may use, at most 24 (CMake passes the
+# same figure as J and as the test's PROCESSORS). Each compile is a whole libr4d unit, minutes for
+# the largest, so a fixed 24 would overload a smaller machine.
+J = int(os.environ.get("J") or min(24, len(os.sched_getaffinity(0))))
 cc = json.load(open(bd + "/compile_commands.json"))
 units = [e for e in cc if e["file"].endswith(".hip") and
          ("/libr4d/" in e["file"] or "/core/device/" in e["file"] or "/core/sched/" in e["file"])]
@@ -28,6 +35,18 @@ def sregs(t):
         return list(range(int(m.group(1)), int(m.group(2)) + 1))
     m = re.fullmatch(r"s(\d+)", t)
     return [int(m.group(1))] if m else []
+
+
+def fresh(e, s):
+    """The assembly at `s` is newer than the build's object for unit `e`: nothing it depends on has changed since."""
+    obj = e.get("output")
+    if not obj:
+        return False
+    obj = os.path.join(e["directory"], obj)
+    try:
+        return os.path.getmtime(s) > os.path.getmtime(obj)
+    except OSError:
+        return False
 
 
 def run(e):
@@ -48,6 +67,8 @@ def run(e):
     o += shlex.split(os.environ.get("AUDIT_FLAGS", ""))
     if "--reuse" in sys.argv and os.path.exists(s):
         return s
+    if "--fresh" not in sys.argv and not os.environ.get("AUDIT_FLAGS") and fresh(e, s):
+        return s
     o = [x for x in o if x != e["file"]] + ["--offload-device-only", "-S", "-o", s, e["file"]]
     r = subprocess.run(o, cwd=e["directory"], capture_output=True, text=True)
     if r.returncode:
@@ -56,7 +77,7 @@ def run(e):
     return s
 
 
-with cf.ThreadPoolExecutor(int(os.environ.get("J", "24"))) as ex:
+with cf.ThreadPoolExecutor(J) as ex:
     sfs = [s for s in ex.map(run, units) if s]
 LABEL = re.compile(r"^(\.LBB\w+):")
 FALL = re.compile(r"^; %bb\.\d+:")
@@ -190,8 +211,8 @@ def audit(row, lines):
             st = step(st, s, row)
 
 
-bad = nk = skip = keep = 0
-for fn in sorted(sfs):
+def audit_file(fn):
+    """Every chained kernel of one unit's assembly, audited: a row per kernel."""
     cur = None
     rows = []
     body = []
@@ -200,9 +221,13 @@ for fn in sorted(sfs):
         if m:
             if cur is not None:
                 audit(cur, body)
-            cur = {"name": m.group(1), "dc": 0, "after": 0, "ex": []}
-            rows.append(cur)
+            cur = None
             body = []
+            # Only chained kernels are reported, so only their bodies are walked: the others are most
+            # of every unit, and walking them took minutes.
+            if "r4dchain" in m.group(1):
+                cur = {"name": m.group(1), "dc": 0, "after": 0, "ex": []}
+                rows.append(cur)
             continue
         if cur is None:
             continue
@@ -216,6 +241,15 @@ for fn in sorted(sfs):
         body.append(s)
     if cur is not None:
         audit(cur, body)
+    return rows
+
+
+bad = nk = skip = keep = 0
+# One process a unit: the walk is pure Python, and the units are independent. Forked, not the
+# default forkserver (Python 3.14): this script is top-level code that a fresh interpreter would rerun.
+with cf.ProcessPoolExecutor(J, mp_context=multiprocessing.get_context("fork")) as ex:
+    per_file = list(ex.map(audit_file, sorted(sfs)))
+for rows in per_file:
     for r in rows:
         if "r4dchain" not in r["name"]:
             continue
