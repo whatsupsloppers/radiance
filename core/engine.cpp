@@ -1840,7 +1840,7 @@ int Engine::step_loop() {
             step_batch_.store(nullptr, std::memory_order_release);
             drain_completed();
             sched_.publish(/*idle=*/true);
-            for (auto& rk : ranks_) rk->ctx.ct_idle();   /* the CPU tail's workers may sleep */
+            for (auto& rk : ranks_) rk->ctx.tail_idle(); /* tail workers may sleep */
             /* Work is waiting only on the encoder: loop immediately. */
             if (sched_.encodes_pending()) { idle = 0; continue; }
             /* Release deferred by the last step. A request cancelled while a drafter pass was being
@@ -2152,7 +2152,7 @@ int Engine::step_loop() {
         }
         /* The CPU tail (core/runtime/cputail.h): merges that ran past the watchdog (the card
          * recomputed them, the output is correct) and the switch-off, logged. */
-        for (auto& rk : ranks_) rk->ctx.ct_poll();
+        for (auto& rk : ranks_) rk->ctx.tail_poll();
         if (t_on) phase_mark(PH_COLLECT);
         if (st < 0) return fail_loop(st);
         /* The step's sampler chain, verify op included, has returned: one line at the first

@@ -22,6 +22,7 @@
 #include "residency.h"
 #include "rowprefetch.h"
 #include "stager.h"
+#include "tail.h"
 #include "wtab.h"
 #include "device/device.h"
 
@@ -374,6 +375,40 @@ public:
      * calls are no-ops. */
     void xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
+    /* Modular off-rank expert tail backend (tail.h), e.g. GpuTail for Tier::PeerVRAM. Sits beside
+     * the untouched CPU tail (ct_): when attached and serving a layer, tail_* dispatches to it;
+     * otherwise calls fall through unchanged to ct_*. */
+    void tail_attach(std::unique_ptr<ExpertTail> t);
+    void tail_close();
+    bool tail_on() const { return tail_ != nullptr; }
+    ExpertTail* tail_backend() const { return tail_.get(); }
+    bool tail_serves(int32_t layer, TailTile* out = nullptr) const;
+    int  tail_post(const RadCpuTail* d);
+    int  tail_merge(rad_buf edn, int64_t n_embd);
+    int  tail_merge_add(rad_buf y, int64_t n_embd, int64_t r0, int64_t rows);
+    void tail_kick();
+    void tail_idle();
+    int  tail_quiesce();
+    void tail_poll();
+    TailMetrics tail_snapshot() const;
+
+    /* Minimal Ctx accessors for ExpertTail implementations (keeps backends out of Ctx/CtState
+     * internals while supporting recorded tapes and live mover weight-table refreshes). */
+    int  tail_refresh_slot(int32_t slot) { return ct_refresh_slot(slot); }
+    bool tail_lookup_wtab(rad_weight w, int32_t* slot_out, void*** dev_entry_out,
+                          std::vector<int32_t>* all_slots = nullptr) const;
+    void tail_mark_unready() { ct_unready_ = true; }
+    int  tail_rank() const { return rank_; }
+    int  tail_device() const { return device_; }
+    RadStream tail_stream() const { return stream_; }
+    RadStream tail_cur_stream() const { return cur_stream(); }
+    void* tail_buf_ptr(rad_buf b) { return buf_ptr(b); }
+    void tail_fail_step(int rc, std::string msg) { step_fail_ = std::move(msg); step_status_ = rc; }
+    Registry* tail_registry() const { return registry_; }
+    const Program* tail_program() const { return program_; }
+    const ResidencyTable* tail_residency() const { return residency_; }
+    int  tail_lane() const { return lane_; }
+
     /* The CPU tail (cputail.h): host-pool experts computed on the CPU at decode. ct_open at
      * bringup under RADIANCE_CPU_TAIL=1, after placement has made its pinned pools. ct_post
      * returns 1 when it issued its kernel, and the block must then issue ct_merge. */
@@ -841,6 +876,10 @@ private:
     void xp_free(XpState& x);
     /* The CPU tail's state (cputail_state.h), null while it is off. */
     std::unique_ptr<CtState> ct_;
+    /* Modular off-rank expert tail backend (tail.h), null while off. */
+    std::unique_ptr<ExpertTail> tail_;
+    /* Which arm handled the most recent posted layer: 0 none, 1 CpuTail, 2 ExpertTail. */
+    int tail_active_ = 0;
     /* Set by ct_post when a layer's GEMM tables do not exist yet (their first issue is later in this
      * pass): the pass goes on the card whole, but the next issue of the same key will hand experts to
      * the CPU, so run_pass keeps no recording made under it (the audit would see other stretches). */

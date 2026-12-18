@@ -1688,13 +1688,27 @@ int rad_expert_prefetch_step(RadCtx* c, int layer) {
     return c ? static_cast<rad::Ctx*>(c)->xp_step(layer) : RAD_E_INVAL;
 }
 int rad_cpu_tail_on(RadCtx* c) {
-    return c && static_cast<rad::Ctx*>(c)->ct_on() ? 1 : 0;
+    if (!c) return 0;
+    const auto* ctx = static_cast<rad::Ctx*>(c);
+    return (ctx->ct_on() || ctx->tail_on()) ? 1 : 0;
+}
+int rad_tail_serves(RadCtx* c, int layer, int* max_rows, int* max_slots, int* gather_merge) {
+    if (!c) return 0;
+    rad::TailTile tt{};
+    if (!static_cast<rad::Ctx*>(c)->tail_serves(layer, &tt)) return 0;
+    if (max_rows) *max_rows = tt.max_rows;
+    if (max_slots) *max_slots = tt.max_slots;
+    if (gather_merge) *gather_merge = tt.gather_merge ? 1 : 0;
+    return 1;
 }
 int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) {
-    return c ? static_cast<rad::Ctx*>(c)->ct_post(d) : 0;
+    return c ? static_cast<rad::Ctx*>(c)->tail_post(d) : 0;
 }
 int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd) {
-    return c ? static_cast<rad::Ctx*>(c)->ct_merge(edn, n_embd) : RAD_E_INVAL;
+    return c ? static_cast<rad::Ctx*>(c)->tail_merge(edn, n_embd) : RAD_E_INVAL;
+}
+int rad_cpu_tail_merge_add(RadCtx* c, rad_buf y, int64_t n_embd, int64_t r0, int64_t rows) {
+    return c ? static_cast<rad::Ctx*>(c)->tail_merge_add(y, n_embd, r0, rows) : RAD_E_INVAL;
 }
 
 void* rad_weight_ptr(RadCtx* c, rad_weight w) {

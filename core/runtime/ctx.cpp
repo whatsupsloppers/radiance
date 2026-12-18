@@ -65,6 +65,99 @@ int Ctx::init(const CtxDesc& d) {
     return RAD_OK;
 }
 
+void Ctx::tail_attach(std::unique_ptr<ExpertTail> t) {
+    tail_close();
+    tail_ = std::move(t);
+}
+
+void Ctx::tail_close() {
+    if (tail_) {
+        tail_->close();
+        tail_.reset();
+    }
+    tail_active_ = 0;
+}
+
+bool Ctx::tail_serves(int32_t layer, TailTile* out) const {
+    if (!tail_ || !tail_->serves(layer)) return false;
+    if (out) *out = tail_->tile();
+    return true;
+}
+
+int Ctx::tail_post(const RadCpuTail* d) {
+    tail_active_ = 0;
+    if (!d) return 0;
+    if (tail_ && tail_->serves(d->layer)) {
+        const int rc = tail_->post(*this, *d);
+        if (rc > 0) tail_active_ = 2;
+        return rc;
+    }
+    if (ct_) {
+        const int rc = ct_post(d);
+        if (rc > 0) tail_active_ = 1;
+        return rc;
+    }
+    return 0;
+}
+
+int Ctx::tail_merge(rad_buf edn, int64_t n_embd) {
+    const int active = tail_active_;
+    tail_active_ = 0;
+    if (active == 2 && tail_) return tail_->merge(*this, edn, n_embd);
+    if (active == 1 && ct_) return ct_merge(edn, n_embd);
+    return RAD_OK;
+}
+
+int Ctx::tail_merge_add(rad_buf y, int64_t n_embd, int64_t r0, int64_t rows) {
+    const int active = tail_active_;
+    tail_active_ = 0;
+    if (active == 2 && tail_) return tail_->merge_add(*this, y, n_embd, r0, rows);
+    return RAD_OK;
+}
+
+void Ctx::tail_kick() {
+    if (tail_) tail_->kick();
+    if (ct_) ct_kick();
+}
+
+void Ctx::tail_idle() {
+    if (tail_) tail_->idle();
+    if (ct_) ct_idle();
+}
+
+int Ctx::tail_quiesce() {
+    return tail_ ? tail_->quiesce() : RAD_OK;
+}
+
+void Ctx::tail_poll() {
+    if (tail_) tail_->poll(*this);
+    if (ct_) ct_poll();
+}
+
+TailMetrics Ctx::tail_snapshot() const {
+    return tail_ ? tail_->snapshot() : TailMetrics{};
+}
+
+bool Ctx::tail_lookup_wtab(rad_weight w, int32_t* slot_out, void*** dev_entry_out,
+                           std::vector<int32_t>* all_slots) const {
+    if (!w || (size_t)w >= wmemb_head_.size() || wmemb_head_[w] < 0) return false;
+    bool found = false;
+    for (int32_t h = wmemb_head_[w]; h >= 0; h = wmemb_[(size_t)h].next) {
+        const WMemb& m = wmemb_[(size_t)h];
+        if (m.slot < 0 || (size_t)m.slot >= wtabs_.size()) continue;
+        const WeightTable& t = wtabs_[(size_t)m.slot];
+        if (!t.dev || !t.checked) continue;
+        if (!found) {
+            if (slot_out) *slot_out = m.slot;
+            if (dev_entry_out) *dev_entry_out = static_cast<void**>(t.dev) + m.entry;
+            found = true;
+        }
+        if (all_slots && std::find(all_slots->begin(), all_slots->end(), m.slot) == all_slots->end())
+            all_slots->push_back(m.slot);
+    }
+    return found;
+}
+
 int Ctx::quiesce() {
     if (stream_) RAD_TRY(rad_stream_sync(stream_));
     if (lane1_) RAD_TRY(rad_stream_sync(lane1_));
@@ -76,6 +169,7 @@ void Ctx::shutdown() {
         fatal("refusing to free a runtime context whose compute streams did not drain");
     oracle_close();
     xp_close();
+    tail_close();
     ct_close();
     row_prefetch_done();
     rowpf_worker_.reset();   /* joins the read-ahead helper, if one started */
@@ -1617,7 +1711,7 @@ int Ctx::run_pass(const RadBatch* b) {
 
 int Ctx::run_step(const RadBatch* b) {
     if (!b) return RAD_E_INVAL;
-    if (ct_) ct_kick();
+    tail_kick();
     if (!arch_step_) {
         RAD_WARN("Ctx::run_step: no architecture step function was installed");
         return RAD_E_STATE;
