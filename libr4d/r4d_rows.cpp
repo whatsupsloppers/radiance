@@ -1197,9 +1197,19 @@ static const RadConstraint cAttnDecodeH128G16I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
+static const RadConstraint cAttnDecodeGqH128G16I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
 static const RadConstraint cAttnDecodeH128G16Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeGqH128G16Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 
 /* Key rename: libr4d writes C_IN("q_dtype","bf16") and C_IN("kv_dtype","bf16"); docs/OPS.md's
@@ -4370,6 +4380,18 @@ ROW_DEV("attn_decode_h128_gqa16_bf16kv", "attn_paged", "attn",
     "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
     D_7,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G16Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_bf16, r4d_rad_attn_decode_h128_gqa16_scratch, nullptr, nullptr, r4d_shape_attn_paged),
+
+ROW_DEV("attn_decode_ghq_h128_gqa16_i8", "attn_paged_gate_had_quant", "attn",
+    D_13,
+    "attn_decode_h128_gqa16_i8's geometry; gate_had_quant_i8g over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    D_12,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeGqH128G16I8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_ghq_h128_gqa16_i8, r4d_rad_attn_decode_h128_gqa16_i8_scratch, nullptr, nullptr, nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant),
+
+ROW_DEV("attn_decode_ghq_h128_gqa16_bf16kv", "attn_paged_gate_had_quant", "attn",
+    D_13,
+    "attn_decode_h128_gqa16_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeGqH128G16Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_ghq_h128_gqa16_bf16, r4d_rad_attn_decode_h128_gqa16_scratch, nullptr, nullptr, nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant),
 
 ROW_DEV_NOTUNE("attn_vit_h72_bf16", "attn_dense", "attn",
     "dense non-causal vision-encoder attention, varlen over images / windows",

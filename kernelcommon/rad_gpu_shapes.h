@@ -1396,6 +1396,7 @@ extern "C" int RAD_SHAPES_FN(shape_qk_norm_rope_gate)(const RadParam* p, int n_p
     const int64_t nq  = pi(p, n_p, "n_head");
     const int64_t nkv = pi(p, n_p, "n_head_kv");
     const int64_t rot = pi(p, n_p, "rot");
+    const bool no_norm = pi(p, n_p, "no_norm", 0) != 0;
     const uint32_t Q  = dt_act(p, n_p, "q_dtype");
     /* The kernel reads the cos/sin and position widths off the operands; the optional `cs_f32` /
      * `pos_i64` keys declare the same, so they decide what is allocated here. The issuing arch
@@ -1412,9 +1413,9 @@ extern "C" int RAD_SHAPES_FN(shape_qk_norm_rope_gate)(const RadParam* p, int n_p
         opd(CS, M, rot),
         opd_idx(M, 0, M),
         /* The QK norm gains, one per head channel: f32 in every architecture plugin here (vLLM's
-         * are bf16). The shim requires both to agree, since one flag serves both. */
-        nq ? opd((uint32_t)RAD_F32, hd) : opd_none(),
-        opd((uint32_t)RAD_F32, hd),
+         * are bf16). Absent when `no_norm` is set (models without QK norms). */
+        (!no_norm && nq) ? opd((uint32_t)RAD_F32, hd) : opd_none(),
+        no_norm ? opd_none() : opd((uint32_t)RAD_F32, hd),
         nq ? opd(Q, M, nq * hd) : opd_none(),
         opd(Q, M, nkv * hd),
         /* `gate_out` absent, as the fp8 gated attention block passes it: `gate_quant_fp8` reads

@@ -561,7 +561,7 @@ static int g8_decode_common(const RadArgs* a, R4DArgs* r, int head_dim, long lon
     return RAD_OK;
 }
 
-#if R4D_ATTN_H256
+#if R4D_ATTN_H256 || (R4D_ATTN_H128 && R4D_ATTN_GQA == 16)
 /* ---- attn_paged_gate_quant: attn_paged's eight operands, then the gate, codes and scales.
  * The gate is a [T, n_head, head_dim] column view of the [q|gate] projection; its (token, head)
  * rows are one pitch apart only if the view narrowed the last axis alone. */
@@ -614,6 +614,9 @@ static int g8_gate_quant_args(const RadArgs* a, const R4DArgs& r, R4DGateQuant* 
     gq->rot  = rot ? 1 : 0;
     return RAD_OK;
 }
+#endif
+
+#if R4D_ATTN_H256
 
 /* bf16-cache decode, plain and with the gate and quantiser in the merge (`_gq` E4M3 or int8 codes,
  * `_ghq` rotated int8 codes for an out projection stored rotated). */
@@ -678,6 +681,26 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_h128_gqa, _i8)(const RadArgs* a, RadSt
     if (rc != RAD_OK) return rc;
     return g8_decode_launch<128, 0, O_KVI8>(&r, stream);
 }
+#if R4D_ATTN_GQA == 16
+extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h128_gqa, _bf16)(const RadArgs* a, RadStream stream) {
+    R4DArgs r;
+    const int rc = g8_decode_common(a, &r, 128);
+    if (rc != RAD_OK) return rc;
+    R4DGateQuant gq{};
+    const int gc = g8_gate_quant_args(a, r, &gq, true);
+    if (gc != RAD_OK) return gc;
+    return g8_decode_launch<128, 1>(&r, stream, &gq);
+}
+extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h128_gqa, _i8)(const RadArgs* a, RadStream stream) {
+    R4DArgs r;
+    const int rc = g8_decode_common(a, &r, 128, 2 * 128 + 4);
+    if (rc != RAD_OK) return rc;
+    R4DGateQuant gq{};
+    const int gc = g8_gate_quant_args(a, r, &gq, true);
+    if (gc != RAD_OK) return gc;
+    return g8_decode_launch<128, 0, O_KVI8>(&r, stream, &gq);
+}
+#endif
 #endif
 
 #if R4D_ATTN_H256

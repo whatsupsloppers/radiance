@@ -695,7 +695,7 @@ extern "C" int RAD_FUSE_FN(fuse_gdn_conv_recurrent_update)(const RadParam* p, in
  * (rows: qk_norm_rope_gate_kv_store_fp8 and _bf16; kernel: libr4d/r4d_qk_norm_rope_gate.hip,
  * r4d_qk_norm_rope_gate_kernel under KV)
  *
- * Operands: [0] q_gate?  [1] k  [2] cos_sin  [3] positions  [4] q_w?  [5] k_w  [6] q_out?
+ * Operands: [0] q_gate?  [1] k  [2] cos_sin  [3] positions  [4] q_w?  [5] k_w?  [6] q_out?
  *           [7] k_out  [8] gate_out?  [9] v  [10] slot_mapping  [11] kv_cache
  *
  * No temporaries: the store reads the prologue's own `k_out`, which the fold writes as well. */
@@ -709,8 +709,8 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store)(const RadParam* p, i
         s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head")
          .mirror(p, n_p, "n_head_kv").mirror(p, n_p, "rot").mirror(p, n_p, "q_dtype")
          .mirror_opt(p, n_p, "eps").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "cs_f32")
-         .mirror_opt(p, n_p, "pos_i64");
-        return s.wire({ opt(0), 1, 2, 3, opt(4), 5, opt(6), 7, opt(8) });
+         .mirror_opt(p, n_p, "pos_i64").mirror_opt(p, n_p, "no_norm");
+        return s.wire({ opt(0), 1, 2, 3, opt(4), opt(5), opt(6), 7, opt(8) });
     }
     case 1: {
         Step s(out, "kv_store");
@@ -730,7 +730,7 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store)(const RadParam* p, i
  * (rows: qk_norm_rope_gate_kv_store_streamed_{fp8,bf16}; kernel: r4d_qk_norm_rope_gate.hip under
  * QK_KV_STREAMED)
  *
- * Operands: [0] q_gate?  [1] k  [2] cos_sin  [3] positions  [4] q_w?  [5] k_w  [6] q_out?
+ * Operands: [0] q_gate?  [1] k  [2] cos_sin  [3] positions  [4] q_w?  [5] k_w?  [6] q_out?
  *           [7] k_out  [8] gate_out?  [9] v  [10] slot_mapping  [11] kv_cache
  *           [12] res  [13] host  [14] slot_block?
  *
@@ -746,8 +746,8 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store_streamed)(const RadPa
         s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head")
          .mirror(p, n_p, "n_head_kv").mirror(p, n_p, "rot").mirror(p, n_p, "q_dtype")
          .mirror_opt(p, n_p, "eps").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "cs_f32")
-         .mirror_opt(p, n_p, "pos_i64");
-        return s.wire({ opt(0), 1, 2, 3, opt(4), 5, opt(6), 7, opt(8) });
+         .mirror_opt(p, n_p, "pos_i64").mirror_opt(p, n_p, "no_norm");
+        return s.wire({ opt(0), 1, 2, 3, opt(4), opt(5), opt(6), 7, opt(8) });
     }
     case 1: {
         Step s(out, "kv_store_streamed");

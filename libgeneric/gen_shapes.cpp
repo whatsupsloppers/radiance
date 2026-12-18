@@ -805,9 +805,11 @@ extern "C" int gen_shape_qk_norm_rope_gate(const RadParam* p, int n_p, int opera
                                            RadOpdDesc* out) {
     const int64_t M = PI("M"), hd = PI("head_dim"), nq = PI("n_head");
     const int64_t nkv = PI("n_head_kv"), rot = PI("rot");
+    const bool no_norm = PID("no_norm", 0) != 0;
     const uint32_t Q = DT("q_dtype"), CS = PI("cs_f32") ? kF32 : kBF16;
     GEN_RET(nq ? opd(Q, M, nq * 2 * hd) : opd_none(), opd(Q, M, nkv * hd), opd(CS, M, rot),
-            opd_idx(M, 0, M), nq ? opd(kF32, hd) : opd_none(), opd(kF32, hd),
+            opd_idx(M, 0, M), (!no_norm && nq) ? opd(kF32, hd) : opd_none(),
+            no_norm ? opd_none() : opd(kF32, hd),
             nq ? opd(Q, M, nq * hd) : opd_none(), opd(Q, M, nkv * hd), opd_none());
 }
 

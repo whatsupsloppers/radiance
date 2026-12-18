@@ -2830,7 +2830,7 @@ static void qk_prologue_case(const Plugin& pl, uint32_t gain_dt, bool yarn = fal
  * The inputs span the clamp (v up to +-2000, k normed and rotated), reaching E4M3's +-448
  * saturation and its subnormals. A pad row (slot -1) and a slot past the cache's end must store
  * nothing. The engine's geometry: 12 query heads and 2 kv heads of 256, rot 64. */
-static void qk_kv_fold_case(const Plugin& pl, bool bf16, int kvq = 0) {
+static void qk_kv_fold_case(const Plugin& pl, bool bf16, int kvq = 0, bool no_norm = false) {
     const char* row = bf16     ? "qk_norm_rope_gate_kv_store_bf16"
                     : kvq == 1 ? "qk_norm_rope_gate_kv_store_fp8v4"
                     : kvq == 2 ? "qk_norm_rope_gate_kv_store_k6v4"
@@ -2838,14 +2838,16 @@ static void qk_kv_fold_case(const Plugin& pl, bool bf16, int kvq = 0) {
                     : kvq == 4 ? "qk_norm_rope_gate_kv_store_i4r"
                     : kvq == 5 ? "qk_norm_rope_gate_kv_store_i6r" : "qk_norm_rope_gate_kv_store_fp8";
     if (!sel(row)) return;
-    const std::string nm_s = std::string(row) + " is byte-identical to the prologue + kv_store";
+    const std::string nm_s = std::string(row) +
+        (no_norm ? " (no_norm=1) is byte-identical to rope + kv_store"
+                 : " is byte-identical to the prologue + kv_store");
     const char* name = nm_s.c_str();
     const uint32_t cdt = bf16 ? RAD_BF16 : kvq == 3 ? RAD_I8 : kvq == 4 ? RAD_I4R
                        : kvq == 5 ? RAD_I6R : RAD_F8E4M3;
     const char* cname = bf16 ? "bf16" : kvq == 1 ? "fp8_v4" : kvq == 2 ? "k6_v4"
                       : kvq == 3 ? "i8" : kvq == 4 ? "i4r" : kvq == 5 ? "i6r" : "fp8_e4m3";
     const RadKernelInfo* rk = find(pl, row);
-    const RadKernelInfo* rf = find(pl, "qk_norm_rope_gate");
+    const RadKernelInfo* rf = find(pl, no_norm ? "rope_bf16" : "qk_norm_rope_gate");
     const RadKernelInfo* rs = find(pl, bf16 ? "kv_store_bf16" : kvq == 1 ? "kv_store_fp8v4"
                                        : kvq == 2 ? "kv_store_k6v4"
                                        : kvq == 3 ? "kv_store_i8"
@@ -2854,8 +2856,9 @@ static void qk_kv_fold_case(const Plugin& pl, bool bf16, int kvq = 0) {
     const RadKernelInfo* rt = find(pl, "rope_table_f32");
     if (!rk || !rf || !rs || !rt) { ok(name, false, "row absent"); return; }
 
-    const int64_t M = 48, nq = 12, nkv = 2, hd = 256, rot = 64, ctx = 4096, bs = 16, nb = 6;
-    const double  theta = 1e7, eps = 1e-6, wadd = 1.0;
+    const int64_t M = 48, nq = no_norm ? 32 : 12, nkv = 2, hd = no_norm ? 128 : 256,
+                  rot = no_norm ? 128 : 64, ctx = 4096, bs = 16, nb = 6;
+    const double  theta = no_norm ? 5e6 : 1e7, eps = 1e-6, wadd = no_norm ? 0.0 : 1.0;
     std::vector<int32_t> pos((size_t)M), slot((size_t)M);
     for (int64_t t = 0; t < M; ++t) {
         pos[(size_t)t]  = (int32_t)((t * 97 + 5) % ctx);
@@ -2866,9 +2869,13 @@ static void qk_kv_fold_case(const Plugin& pl, bool bf16, int kvq = 0) {
 
     StLcg32 rng(0x9e3779b9u);
     auto rnd = [&](float span) { return rng.next_sym(span); };
-    std::vector<uint16_t> hqg((size_t)M * nq * 2 * hd), hk((size_t)M * nkv * hd),
-                          hv((size_t)M * nkv * hd);
+    std::vector<uint16_t> hqg((size_t)M * nq * 2 * hd), hq_src((size_t)M * nq * hd),
+                          hk((size_t)M * nkv * hd), hv((size_t)M * nkv * hd);
     for (auto& x : hqg) x = h_to_bf16(rnd(4.0f));
+    for (int64_t t = 0; t < M; ++t)
+        for (int64_t h = 0; h < nq; ++h)
+            for (int64_t d = 0; d < hd; ++d)
+                hq_src[(size_t)((t * nq + h) * hd + d)] = hqg[(size_t)((t * nq + h) * 2 * hd + d)];
     for (auto& x : hk)  x = h_to_bf16(rnd(4.0f));
     for (auto& x : hv)  x = h_to_bf16(rnd(2000.0f));
     std::vector<float> fwq((size_t)hd), fwk((size_t)hd);
@@ -2880,7 +2887,7 @@ static void qk_kv_fold_case(const Plugin& pl, bool bf16, int kvq = 0) {
 
     const size_t kb = hk.size() * 2, qb = (size_t)M * nq * hd * 2;
     void* d_qg = dput(hqg), *d_v = dput(hv), *d_kA = dput(hk), *d_kB = dput(hk);
-    void* d_qA = dalloc(qb), *d_qB = dalloc(qb), *d_cA = dput(hc), *d_cB = dput(hc);
+    void* d_qA = no_norm ? dput(hq_src) : dalloc(qb), *d_qB = dalloc(qb), *d_cA = dput(hc), *d_cB = dput(hc);
     void* d_wq = dput(fwq), *d_wk = dput(fwk), *d_p = dput(pos), *d_sl = dput(slot);
     void* d_cs = dalloc((size_t)ctx * rot * 4);
     if (!d_qg || !d_v || !d_kA || !d_kB || !d_qA || !d_qB || !d_cA || !d_cB || !d_wq || !d_wk ||
@@ -2896,12 +2903,26 @@ static void qk_kv_fold_case(const Plugin& pl, bool bf16, int kvq = 0) {
         return std::vector<RadTensor>{
             T(d_qg, RAD_BF16, { M, nq * 2 * hd }), T(k, RAD_BF16, { M, nkv * hd }),
             T(d_cs, RAD_F32, { ctx, rot }), T(d_p, RAD_I32, { M }),
-            T(d_wq, RAD_F32, { hd }), T(d_wk, RAD_F32, { hd }),
+            no_norm ? RadTensor{} : T(d_wq, RAD_F32, { hd }),
+            no_norm ? RadTensor{} : T(d_wk, RAD_F32, { hd }),
             T(q, RAD_BF16, { M, nq * hd }), T(k, RAD_BF16, { M, nkv * hd }), RadTensor{} };
     };
     auto cache = [&](void* c) { return T(c, cdt, { nb, nkv, bs, crow }); };
 
-    { std::vector<RadTensor> ts = prologue(d_kA, d_qA); run_case(rf, ts, pq); }
+    if (no_norm) {
+        auto rparam = [&](int64_t nh) {
+            return std::vector<RadParam>{ PI("M", M), PI("head_dim", hd), PI("n_head", nh),
+                PI("n_head_kv", 0), PF("theta", theta), PF("scale", 1.0), PS("mode", "neox"),
+                PI("rotary_dim", rot) };
+        };
+        std::vector<RadTensor> tq = { T(d_qA, RAD_BF16, { M, nq * hd }), T(d_p, RAD_I32, { M }) };
+        std::vector<RadTensor> tk = { T(d_kA, RAD_BF16, { M, nkv * hd }), T(d_p, RAD_I32, { M }) };
+        std::vector<RadParam> prq = rparam(nq), prk = rparam(nkv);
+        run_case(rf, tq, prq);
+        run_case(rf, tk, prk);
+    } else {
+        std::vector<RadTensor> ts = prologue(d_kA, d_qA); run_case(rf, ts, pq);
+    }
     {
         std::vector<RadTensor> ts = { T(d_kA, RAD_BF16, { M, nkv * hd }),
             T(d_v, RAD_BF16, { M, nkv * hd }), T(d_sl, RAD_I32, { M }), cache(d_cA) };
@@ -2916,6 +2937,7 @@ static void qk_kv_fold_case(const Plugin& pl, bool bf16, int kvq = 0) {
         ts.push_back(cache(d_cB));
         std::vector<RadParam> ps = pq;
         ps.push_back(PI("block_size", bs)); ps.push_back(PS("kv_dtype", cname));
+        if (no_norm) ps.push_back(PI("no_norm", 1));
         run_case(rk, ts, ps);
     }
 
@@ -3956,13 +3978,16 @@ static void dspark_walk_case(const Plugin& pl) {
  * `rot` is `attn_decode_ghq_h256_gqa12_<kv>` against the attention and `gate_had_quant_i8g`: int8
  * codes behind the width-128 Hadamard, in both merge forms. */
 static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = false,
-                              int kvq = 0, bool rot = false, int nq = 12, bool chain = false) {
+                              int kvq = 0, bool rot = false, int nq = 12, bool chain = false,
+                              int hd = 256, int bs = 4) {
     const std::string kvs = bf16 ? "bf16kv" : kvq == 1 ? "fp8v4" : kvq == 2 ? "k6v4"
                           : kvq == 3 ? "i8" : kvq == 4 ? "i4r" : kvq == 5 ? "i6r" : "fp8kv";
     /* `nq` 8 and 4 are Qwen4-35B-A3B's 4-token-page units (one or two ranks, and four); 12 is
-     * Flash-Next's. The generalisation over the ratio follows zihaomu's in Radiance PR #802. */
-    const std::string geometry = nq == 8 ? "h256_gqa8_bs4_" : nq == 4 ? "h256_gqa4_bs4_"
-                                                                        : "h256_gqa12_";
+     * Flash-Next's; 16 at hd=128 bs=16 is MiniCPM5-15B-A2.5B's. */
+    const std::string geometry = hd == 128 && nq == 16 ? "h128_gqa16_"
+                               : nq == 8 ? "h256_gqa8_bs4_"
+                               : nq == 4 ? "h256_gqa4_bs4_"
+                               : "h256_gqa12_";
     const std::string fold = (rot ? "attn_decode_ghq_" : "attn_decode_gq_") + geometry + kvs;
     const std::string pair = "attn_decode_" + geometry + kvs;
     if (!sel(fold.c_str())) return;
@@ -3975,7 +4000,7 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     const RadKernelInfo* rg = find(pl, rot ? "gate_had_quant_i8g" : "gate_quant_fp8");
     if (!rk || !ra || !rg) { ok(name.c_str(), false, "row absent"); return; }
 
-    const int64_t nkv = 1, hd = 256, bs = 4, nb = 96, maxb = 40;
+    const int64_t nkv = 1, nb = 96, maxb = 40;
     StLcg32 rng(0x2545f491u ^ (uint32_t)S);
     auto rnd = [&](float span) { return rng.next_sym(span); };
     std::vector<int32_t> table((size_t)(S * maxb)), used((size_t)S);
@@ -3989,7 +4014,8 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     for (auto& x : hq)  x = h_to_bf16(rnd(2.0f));
     for (auto& x : hqg) x = h_to_bf16(rnd(6.0f));
     const int64_t rowb = kvq_row_bytes(hd, kvq);
-    const uint32_t kdt = bf16 ? RAD_BF16 : kvq == 4 ? RAD_I4R : kvq == 5 ? RAD_I6R : RAD_F8E4M3;
+    const uint32_t kdt = bf16 ? RAD_BF16 : kvq == 3 ? RAD_I8
+                       : kvq == 4 ? RAD_I4R : kvq == 5 ? RAD_I6R : RAD_F8E4M3;
     const size_t cbytes = (size_t)(nb * nkv * bs * rowb) * (bf16 ? 2 : 1);
     std::vector<uint8_t> hc(cbytes);
     if (bf16) {
@@ -37941,6 +37967,10 @@ static void device_phase(const Plugin& pl) {
                     for (int kvq : { 3, 4, 5 })
                         attn_gq_fold_case(pl, sequences, false, rotated, kvq, rotated, g);
                 }
+        for (int sequences : { 3, 24 }) {
+            attn_gq_fold_case(pl, sequences, true, true, 0, true, 16, false, 128, 16);
+            attn_gq_fold_case(pl, sequences, false, true, 3, true, 16, false, 128, 16);
+        }
         for (int64_t n : { (int64_t)3, (int64_t)24 }) {
             attn_gq_fold_case(pl, n, false, false, 3);
             attn_gq_fold_case(pl, n, true);
@@ -39532,6 +39562,8 @@ static void device_phase(const Plugin& pl) {
         qk_prologue_case(pl, RAD_F32, true, 128);
         qk_kv_fold_case(pl, true);
         qk_kv_fold_case(pl, false, 3);
+        qk_kv_fold_case(pl, true, 0, true);
+        qk_kv_fold_case(pl, false, 3, true);
         qk_kv_fold_case(pl, false, 4);
         qk_kv_fold_case(pl, false, 5);
         qsa_qprep_case(pl);

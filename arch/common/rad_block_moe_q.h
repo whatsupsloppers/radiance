@@ -1995,7 +1995,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         !c.calib && rad_op_declared(b, "moe_gemm_q_gated")) {
         const Cohort& co = cohorts[0];
         const char* const dtype = edtype_of(co, 0);
-        if (dtype && !std::strcmp(dtype, "i8a8h")) {
+        if (co.s[0].f == 10 && dtype && !std::strcmp(dtype, "i8a8h")) {
             const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
             const RadParam pg[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * wq[0]),
                                     RAD_INT("K", g.n_embd), RAD_INT("n_expert", co.len),

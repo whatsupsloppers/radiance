@@ -384,8 +384,10 @@ int64_t r4d_rad_attn_decode_h128_gqa2_scratch(const RadArgs*);
 int     r4d_rad_attn_prefill_h128_gqa16_i8 (const RadArgs*, RadStream);
 int     r4d_rad_attn_prefill_h128_gqa16_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_h128_gqa16_i8 (const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h128_gqa16_i8(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa16_bf16 (const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h128_gqa16_bf16(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_scratch(const RadArgs*);
 /* Twelve queries per KV head, head_dim 256 only: Qwen3.8-Flash-Next's QSA layers. Same body,
  * another instantiation (r4d_attn_paged_h256_gqa12.hip). */
