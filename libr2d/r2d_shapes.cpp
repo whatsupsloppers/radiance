@@ -111,6 +111,35 @@ int r2d_shape_moe_gemm_q_i8(const RadParam* p, int n_p, int operand, RadOpdDesc*
     R2D_PICK(list);
 }
 
+/* moe_gemm_ggml's operands in the float logical form (libref's ref_shapes.cpp): a, w [ne, N, K]
+ * f32, sorted_tok, expert_offset, y. */
+int r2d_shape_moe_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const char* ty = gs(p, n_p, "type");
+    int64_t blk = 0;
+    if (ty) {
+        if (!std::strcmp(ty, "q8_0") || !std::strcmp(ty, "iq4_nl")) blk = 32;
+        else if (!std::strcmp(ty, "q5_K") || !std::strcmp(ty, "q6_K") ||
+                 !std::strcmp(ty, "iq2_xxs") || !std::strcmp(ty, "iq1_s") ||
+                 !std::strcmp(ty, "iq3_xxs"))
+            blk = 256;
+    }
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
+    const int64_t ne = gi(p, n_p, "n_expert", 0), tk = gi(p, n_p, "top_k", 0);
+    if (blk <= 0 || M <= 0 || N <= 0 || K <= 0 || (K % blk) != 0 || ne <= 0 || tk <= 0)
+        return RAD_E_UNSUPPORTED;
+    const char* ord = gs(p, n_p, "a_order");
+    const int64_t T = M * tk;
+    const int64_t AR = (ord && !std::strcmp(ord, "sorted")) ? T : M;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_BF16, AR, K),                                  /* a */
+        opd((uint32_t)RAD_F32, ne, N, K),                                /* w (logical) */
+        opd_idx(T, 0, T, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),            /* sorted_tok */
+        opd_idx(ne + 1, 0, T + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX),   /* expert_offset */
+        opd((uint32_t)RAD_BF16, T, N),                                   /* y */
+    };
+    R2D_PICK(list);
+}
+
 /* ================================================================== the rotated int8 producers
  *
  * `x`/`gate_up` at the activation dtype, the codes [M, n] int8, one f32 scale per `group` of

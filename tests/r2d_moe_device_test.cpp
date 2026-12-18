@@ -22,6 +22,10 @@
 #include "../libr2d/r2d_codecs.h"
 #include "../libr2d/r2d_iqr.h"
 #include "../libr2d/r2d_w4nl.h"
+#ifdef R2D_TEST_HAVE_GGML
+#include "lq_ggml_dequant.h"
+#include "lq_ggml_planes.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1466,6 +1470,321 @@ void test_moe_bf16_epsplit(const KernelPlugin& r2d, const KernelPlugin& ref) {
     }
 }
 
+/* ================================================================== 6. r2d_moe_gemm_ggml (DeepSeek-V4.1) */
+
+#ifdef R2D_TEST_HAVE_GGML
+void test_moe_ggml(const KernelPlugin& r2d, const KernelPlugin& ref) {
+    const RadKernelInfo* k256 = find_row(r2d, "r2d_moe_gemm_ggml_qk256");
+    const RadKernelInfo* k32  = find_row(r2d, "r2d_moe_gemm_ggml_qk32");
+    const RadKernelInfo* kref = find_op(ref, "moe_gemm_ggml");
+    if (!k256 || !k32 || !kref) {
+        fail_msg("moe_ggml_rows", "missing r2d_moe_gemm_ggml_qk256/qk32 or ref_moe_gemm_ggml");
+        return;
+    }
+
+    auto find_kind = [](const char* name) -> const lq::ggml::PlaneKind* {
+        for (uint32_t t = 0; t < 64; ++t) {
+            const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(t);
+            if (k && !std::strcmp(k->name, name)) return k;
+        }
+        return nullptr;
+    };
+
+    /* Fill random valid raw native blocks for `k` (keeping fp16 scales finite and moderate). */
+    auto make_blocks = [](const lq::ggml::PlaneKind* k, int64_t rows, int64_t K) {
+        const int64_t nb = K / k->block;
+        const int64_t rb = nb * (int64_t)k->block_bytes;
+        std::vector<uint8_t> buf((size_t)(rows * rb));
+        auto f32_to_f16 = [](float x) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &x, 4);
+            const uint32_t s = (u >> 16) & 0x8000u;
+            int e = (int)((u >> 23) & 0xffu) - 127 + 15;
+            uint32_t m = (u >> 13) & 0x3ffu;
+            if (e <= 0) return (uint16_t)s;
+            if (e >= 31) return (uint16_t)(s | 0x7bffu);
+            return (uint16_t)(s | ((uint32_t)e << 10) | m);
+        };
+        for (size_t i = 0; i < buf.size(); ++i) buf[i] = (uint8_t)(rng_u32() & 0xffu);
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t b = 0; b < nb; ++b) {
+                uint8_t* p = buf.data() + (size_t)(r * rb + b * (int64_t)k->block_bytes);
+                const uint16_t d = f32_to_f16(rng_f32(0.01f, 0.08f));
+                const uint16_t dm = f32_to_f16(rng_f32(0.005f, 0.04f));
+                if (!std::strcmp(k->name, "q6_K")) {
+                    std::memcpy(p + 208, &d, 2);
+                } else if (!std::strcmp(k->name, "q5_K")) {
+                    std::memcpy(p + 0, &d, 2);
+                    std::memcpy(p + 2, &dm, 2);
+                } else {
+                    std::memcpy(p + 0, &d, 2);
+                }
+            }
+        }
+        return buf;
+    };
+
+    /* 6a. Layout / relayout / unrelayout round-trip across all 7 GGML types */
+    {
+        const char* tag = "ggml_layout_roundtrip_all7";
+        bool ok = true;
+        for (const char* tname : { "iq1_s", "iq2_xxs", "iq3_xxs", "q5_K", "q6_K", "iq4_nl", "q8_0" }) {
+            const lq::ggml::PlaneKind* k = find_kind(tname);
+            const RadKernelInfo* kr = (k && k->block == 256) ? k256 : k32;
+            if (!k || !kr->layout || !kr->relayout || !kr->unrelayout) { ok = false; break; }
+            const int64_t N = 16, K = k->block * 2;
+            const auto native = make_blocks(k, N, K);
+            const RadEncoding enc = lq::ggml::encoding_of(k->type);
+            std::vector<int> sel((size_t)enc.n_planes);
+            std::vector<std::vector<uint8_t>> pbuf((size_t)enc.n_planes);
+            std::vector<RadTensor> pt((size_t)enc.n_planes);
+            for (int i = 0; i < enc.n_planes; ++i) {
+                sel[(size_t)i] = i;
+                const RadEncPlane& pl = enc.plane[i];
+                if (pl.kind == RAD_PLANE_TABLE) {
+                    const int64_t rb = rad_enc_row_bytes(pl.dtype, pl.extent[1]);
+                    pbuf[(size_t)i].assign((size_t)(pl.extent[0] * rb), 0);
+                    pt[(size_t)i] = tens(pbuf[(size_t)i].data(), pl.dtype, {pl.extent[0], pl.extent[1]});
+                } else {
+                    const int64_t rows = pl.block[0] > 0 ? N / pl.block[0] : 1;
+                    const int64_t cols = pl.block[1] > 0 ? K / pl.block[1] : 1;
+                    const int64_t rb = rad_enc_row_bytes(pl.dtype, cols);
+                    pbuf[(size_t)i].assign((size_t)(rows * rb), 0);
+                    pt[(size_t)i] = tens(pbuf[(size_t)i].data(), pl.dtype, {rows, cols});
+                }
+            }
+            const RadParam ps[] = {
+                RAD_INT("M", 2), RAD_INT("N", N), RAD_INT("K", K),
+                RAD_INT("n_expert", 4), RAD_INT("top_k", 2),
+                RAD_STR("type", tname), RAD_STR("dtype", "bf16"), RAD_STR("a_order", "token"),
+            };
+            const int n_ps = (int)(sizeof ps / sizeof *ps);
+            RadLayout lay{};
+            if (kr->layout(ps, n_ps, 1, &enc, sel.data(), pt.data(), enc.n_planes, &lay) != RAD_OK) {
+                ok = false; break;
+            }
+            if (kr->unrelayout(ps, n_ps, 1, &enc, sel.data(), native.data(), (int64_t)native.size(),
+                               pt.data(), enc.n_planes) != RAD_OK) {
+                ok = false; break;
+            }
+            std::vector<uint8_t> repacked((size_t)lay.bytes, 0);
+            if (kr->relayout(ps, n_ps, 1, &enc, sel.data(), pt.data(), enc.n_planes,
+                             repacked.data(), lay.bytes) != RAD_OK) {
+                ok = false; break;
+            }
+            if (repacked != native) { ok = false; break; }
+        }
+        if (ok) pass_msg(tag);
+        else    fail_msg(tag, "ggml layout/unrelayout/relayout mismatch");
+    }
+
+    /* 6b. GPU execution across all 7 native types + f32 logical form + EP-split off[0]>0 */
+    struct Case {
+        const char* type;
+        int64_t M, top_k, ne, N, K;
+        bool a_sorted, ptr_table, drop_some, logical_f32;
+        int64_t ep_lo, ep_hi_trim;
+        const char* tag;
+    };
+    const Case cases[] = {
+        /* DeepSeek-V4.1-Flash routed experts: iq1_s & iq2_xxs, decode & prefill, token & sorted */
+        { "iq1_s",   1, 8, 64, 512, 1024, false, true,  false, false, 0, 0, "ggml_iq1s_ds41_dec_tok" },
+        { "iq1_s",  16, 4,  8, 256,  512, true,  true,  true,  false, 0, 0, "ggml_iq1s_pre_srt_mt8" },
+        { "iq2_xxs", 1, 8, 64, 512, 1024, false, true,  false, false, 0, 0, "ggml_iq2xxs_ds41_dec_tok" },
+        { "iq2_xxs",32, 4,  4, 192,  512, true,  false, true,  false, 0, 0, "ggml_iq2xxs_pre_mt16_stk" },
+        { "iq3_xxs", 4, 4,  6, 128,  512, false, true,  true,  false, 0, 0, "ggml_iq3xxs_tok" },
+        { "q5_K",    3, 4,  6,  96,  512, false, true,  false, false, 0, 0, "ggml_q5K_tok" },
+        { "q6_K",    4, 4,  6, 128,  512, true,  false, true,  false, 0, 0, "ggml_q6K_srt_stk" },
+        { "iq4_nl",  2, 4,  8, 128,   96, false, true,  true,  false, 0, 0, "ggml_iq4nl_k96_dspark" },
+        { "q8_0",    6, 4,  6, 137,  160, true,  true,  false, false, 0, 0, "ggml_q8_0_oddN_k160" },
+        { "iq2_xxs", 4, 4,  6,  96,  256, false, false, true,  true,  0, 0, "ggml_logical_f32_stacked" },
+        /* EP-split / cohort-split off[0] > 0 & tail zeroing */
+        { "iq1_s",   8, 4,  6, 128,  256, false, true,  false, false, 7, 5, "ggml_iq1s_epsplit_off0_tail" },
+        { "iq4_nl",  8, 4,  6, 128,  128, true,  true,  false, false, 9, 4, "ggml_iq4nl_epsplit_off0_tail" },
+    };
+
+    constexpr uint16_t kSentinel = 0xBEEFu;
+    for (const auto& c : cases) {
+        const lq::ggml::PlaneKind* k = find_kind(c.type);
+        const RadKernelInfo* kr = (k->block == 256) ? k256 : k32;
+        const int64_t T = c.M * c.top_k;
+        const int64_t AR = c.a_sorted ? T : c.M;
+        const int64_t rb = (c.K / k->block) * (int64_t)k->block_bytes;
+
+        std::vector<int32_t> h_sorted, h_off;
+        if (c.ep_lo > 0) {
+            const int64_t live = T - c.ep_lo - c.ep_hi_trim;
+            h_sorted.resize((size_t)T);
+            for (int64_t i = 0; i < T; ++i) h_sorted[(size_t)i] = (int32_t)i;
+            h_off.assign((size_t)c.ne + 1, (int32_t)c.ep_lo);
+            int64_t cur = c.ep_lo;
+            for (int64_t e = 0; e < c.ne; ++e) {
+                h_off[(size_t)e] = (int32_t)cur;
+                const int64_t share = (e + 1 == c.ne) ? (c.ep_lo + live - cur)
+                                                      : (live / c.ne + (e < (live % c.ne) ? 1 : 0));
+                cur += share;
+            }
+            h_off[(size_t)c.ne] = (int32_t)cur;
+        } else {
+            make_routing(c.M, c.top_k, c.ne, c.drop_some, h_sorted, h_off);
+        }
+
+        auto hA = rand_bf16((size_t)(AR * c.K), -1.0f, 1.0f);
+        const RadParam ps[] = {
+            RAD_INT("M", c.M), RAD_INT("N", c.N), RAD_INT("K", c.K),
+            RAD_INT("n_expert", c.ne), RAD_INT("top_k", c.top_k),
+            RAD_STR("type", c.type), RAD_STR("dtype", "bf16"),
+            RAD_STR("a_order", c.a_sorted ? "sorted" : "token"),
+        };
+        const int n_ps = (int)(sizeof ps / sizeof *ps);
+
+        std::vector<uint8_t> hW_u8;
+        std::vector<float> hW_f32;
+        if (c.logical_f32) hW_f32 = rand_f32((size_t)(c.ne * c.N * c.K), -0.5f, 0.5f);
+        else               hW_u8  = make_blocks(k, c.ne * c.N, c.K);
+
+        /* Reference via libref */
+        std::vector<uint16_t> hY_ref((size_t)(T * c.N), kSentinel);
+        {
+            RadTensor tW = c.logical_f32
+                ? tens(hW_f32.data(), RAD_F32, {c.ne, c.N, c.K})
+                : tens(hW_u8.data(), RAD_U8, {c.ne, c.N, rb});
+            RadTensor ts[5] = {
+                tens(hA.data(), RAD_BF16, {AR, c.K}),
+                tW,
+                tens(h_sorted.data(), RAD_I32, {T}),
+                tens(h_off.data(), RAD_I32, {c.ne + 1}),
+                tens(hY_ref.data(), RAD_BF16, {T, c.N}),
+            };
+            RadArgs a{}; a.t = ts; a.n_t = 5; a.p = ps; a.n_p = n_ps;
+            if (kref->launch(&a, nullptr) != RAD_OK) { fail_msg(c.tag, "libref failed"); continue; }
+            /* Note: libref leaves rows >= off[ne] untouched when sorted_tok >= 0, while device
+             * MoE kernels zero rows >= off[ne] (matching moe_gemm / moe_gemm_q). Normalize tail
+             * expectation to 0 for ep_hi_trim > 0. */
+            if (c.ep_hi_trim > 0) {
+                for (int64_t r = h_off[(size_t)c.ne]; r < T; ++r)
+                    std::fill_n(hY_ref.data() + r * c.N, c.N, (uint16_t)0u);
+            }
+        }
+
+        DevPool pool;
+        void* dA  = pool.upload(hA);
+        void* dST = pool.upload(h_sorted);
+        void* dOF = pool.upload(h_off);
+        std::vector<uint16_t> hY_init((size_t)(T * c.N), kSentinel);
+        Device<uint16_t> dY(hY_init);
+
+        RadTensor tW{};
+        if (c.logical_f32) {
+            tW = tens(pool.upload(hW_f32), RAD_F32, {c.ne, c.N, c.K});
+        } else if (c.ptr_table) {
+            std::vector<void*> pW((size_t)c.ne);
+            for (int64_t e = 0; e < c.ne; ++e)
+                pW[(size_t)e] = pool.upload_raw(hW_u8.data() + e * c.N * rb, (size_t)(c.N * rb));
+            /* Pass declared [ne, N, K] shape (like core/runtime/ctx.cpp) on ptr_table! */
+            tW = tens(pool.upload(pW), RAD_U8, {c.ne, c.N, c.K}, {0, c.K, 1});
+        } else {
+            tW = tens(pool.upload(hW_u8), RAD_U8, {c.ne, c.N, rb});
+        }
+
+        RadTensor ts[5] = {
+            tens(dA, RAD_BF16, {AR, c.K}),
+            tW,
+            tens(dST, RAD_I32, {T}),
+            tens(dOF, RAD_I32, {c.ne + 1}),
+            tens(dY.p, RAD_BF16, {T, c.N}),
+        };
+        RadArgs a{}; a.t = ts; a.n_t = 5; a.p = ps; a.n_p = n_ps;
+        if (kr->launch(&a, nullptr) != RAD_OK) { fail_msg(c.tag, "r2d launch failed"); continue; }
+        hipcheck(hipDeviceSynchronize(), c.tag);
+        auto hY_got = dY.get();
+
+        bool sent_ok = true;
+        for (int64_t r = 0; r < c.ep_lo && sent_ok; ++r)
+            for (int64_t col = 0; col < c.N; ++col)
+                if (hY_got[(size_t)(r * c.N + col)] != kSentinel) sent_ok = false;
+        for (int64_t r = h_off[(size_t)c.ne]; r < T && sent_ok; ++r)
+            for (int64_t col = 0; col < c.N; ++col)
+                if (hY_got[(size_t)(r * c.N + col)] != 0u) sent_ok = false;
+
+        const double rl2 = rel_l2_bf16(hY_got, hY_ref, (size_t)T, (size_t)c.N, (size_t)c.N);
+        std::printf("  [%s] rel_l2 vs libref = %.4e\n", c.tag, rl2);
+        if (!sent_ok || rl2 > 1e-3) {
+            char buf[96];
+            std::snprintf(buf, sizeof buf, "sent_ok=%d rel_l2=%.4e", (int)sent_ok, rl2);
+            fail_msg(c.tag, buf);
+        } else {
+            pass_msg(c.tag);
+        }
+    }
+
+    /* 6c. Large grid nseg > 65535 on iq1_s */
+    {
+        const char* tag = "ggml_iq1s_large_grid_nseg_gt_65535";
+        const lq::ggml::PlaneKind* k = find_kind("iq1_s");
+        const int64_t M = 530000, top_k = 2, T = M * top_k, ne = 2, N = 32, K = 256;
+        const int64_t rb = (K / k->block) * (int64_t)k->block_bytes;
+        std::vector<uint16_t> hA((size_t)(M * K), 0u);
+        for (int64_t t = M - 8; t < M; ++t)
+            for (int64_t j = 0; j < K; ++j)
+                hA[(size_t)(t * K + j)] = rad_f32_to_bf16(0.05f * (float)((t + j) % 13 - 6));
+        std::vector<int32_t> h_sorted((size_t)T);
+        for (int64_t i = 0; i < T; ++i) h_sorted[(size_t)i] = (int32_t)i;
+        std::vector<int32_t> h_off = { 0, (int32_t)(T - 16), (int32_t)T };
+        auto hW = make_blocks(k, ne * N, K);
+
+        DevPool pool;
+        void* dA  = pool.upload(hA);
+        void* dW  = pool.upload(hW);
+        void* dST = pool.upload(h_sorted);
+        void* dOF = pool.upload(h_off);
+        void* dY = nullptr;
+        hipcheck(hipMalloc(&dY, (size_t)(T * N * 2)), tag);
+        hipcheck(hipMemset(dY, 0x5A, (size_t)(T * N * 2)), tag);
+        const RadParam ps[] = {
+            RAD_INT("M", M), RAD_INT("N", N), RAD_INT("K", K),
+            RAD_INT("n_expert", ne), RAD_INT("top_k", top_k),
+            RAD_STR("type", "iq1_s"), RAD_STR("dtype", "bf16"), RAD_STR("a_order", "token"),
+        };
+        RadTensor ts[5] = {
+            tens(dA, RAD_BF16, {M, K}),
+            tens(dW, RAD_U8, {ne, N, rb}),
+            tens(dST, RAD_I32, {T}),
+            tens(dOF, RAD_I32, {ne + 1}),
+            tens(dY, RAD_BF16, {T, N}),
+        };
+        RadArgs a{}; a.t = ts; a.n_t = 5; a.p = ps; a.n_p = 8;
+        if (k256->launch(&a, nullptr) != RAD_OK) {
+            (void)hipFree(dY);
+            fail_msg(tag, "launch failed on nseg > 65535");
+        } else {
+            hipcheck(hipDeviceSynchronize(), tag);
+            std::vector<uint16_t> tail((size_t)(16 * N));
+            hipcheck(hipMemcpy(tail.data(), (const uint16_t*)dY + (size_t)(T - 16) * N,
+                               tail.size() * 2, hipMemcpyDeviceToHost), tag);
+            (void)hipFree(dY);
+            const lq::ggml::DequantFn dq = lq::ggml::dequant_of(k->type);
+            std::vector<float> wr((size_t)K);
+            std::vector<uint16_t> expect((size_t)(16 * N));
+            for (int n = 0; n < N; ++n) {
+                dq(hW.data() + (size_t)((1 * N + n) * rb), wr.data(), K);
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t tok = (T - 16 + r) / top_k;
+                    float acc = 0.0f;
+                    for (int j = 0; j < K; ++j)
+                        acc += rad_bf16_to_f32(hA[(size_t)(tok * K + j)]) * wr[(size_t)j];
+                    expect[(size_t)(r * N + n)] = rad_f32_to_bf16(acc);
+                }
+            }
+            const double rl2 = rel_l2_bf16(tail, expect, 16, (size_t)N, (size_t)N);
+            std::printf("  [%s] rel_l2 = %.4e\n", tag, rl2);
+            if (rl2 > 1e-3) fail_msg(tag, "rel_l2 too high on tail > 65535");
+            else pass_msg(tag);
+        }
+    }
+}
+#endif
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -1513,6 +1832,9 @@ int main(int argc, char** argv) {
     test_moe_w4nl(r2d, ref);
     test_gated_had_g128(r2d, ref);
     test_moe_bf16_epsplit(r2d, ref);
+#ifdef R2D_TEST_HAVE_GGML
+    test_moe_ggml(r2d, ref);
+#endif
 
     std::printf("r2d_moe_device_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

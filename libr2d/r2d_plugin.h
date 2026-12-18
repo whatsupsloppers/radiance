@@ -55,6 +55,17 @@ int r2d_rad_relayout_moe_w4nl(const RadParam*, int, int, const RadEncoding*, con
 int r2d_rad_unrelayout_moe_w4nl(const RadParam*, int, int, const RadEncoding*, const int*,
                                 const void*, int64_t, const RadTensor*, int);
 
+/* --- the grouped GEMM over llama.cpp's native GGUF blocks (r2d_moe_ggml.hip, r2d_ggml_layout.cpp)
+ * for DeepSeek-V4.1 routed experts (iq1_s, iq2_xxs, iq3_xxs, iq4_nl, q5_K, q6_K, q8_0). --- */
+int r2d_rad_moe_gemm_ggml(const RadArgs*, RadStream);
+int r2d_shape_moe_gemm_ggml(const RadParam*, int, int, RadOpdDesc*);
+int r2d_rad_layout_ggml(const RadParam*, int, int, const RadEncoding*, const int*,
+                        const RadTensor*, int, RadLayout*);
+int r2d_rad_relayout_ggml(const RadParam*, int, int, const RadEncoding*, const int*,
+                          const RadTensor*, int, void*, int64_t);
+int r2d_rad_unrelayout_ggml(const RadParam*, int, int, const RadEncoding*, const int*,
+                            const void*, int64_t, const RadTensor*, int);
+
 /* --- paged attention (r2d_attn_paged.hip) --- */
 int r2d_rad_attn_paged(const RadArgs*, RadStream);
 int r2d_rad_attn_paged_i8(const RadArgs*, RadStream);

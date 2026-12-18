@@ -150,6 +150,23 @@ static const RadConstraint cMoeGemmQW4Nl[] = {
     C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
 };
 
+#if defined(R2D_HAVE_GGML)
+static const RadConstraint cMoeGemmGgml256[] = {
+    C_IN("dtype", "bf16"),
+    C_IN("type", "q5_K q6_K iq2_xxs iq1_s iq3_xxs"),
+    C_IN("a_order", "token sorted"),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 256), C_DIV("K", 256),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+};
+static const RadConstraint cMoeGemmGgml32[] = {
+    C_IN("dtype", "bf16"),
+    C_IN("type", "q8_0 iq4_nl"),
+    C_IN("a_order", "token sorted"),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 32), C_DIV("K", 32),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+};
+#endif
+
 /* Paged attention over a bf16 cache, one row a head width: the lanes split the head into
  * head_dim / 32 elements each, so 64, 128 and 256 are the three the kernel is instantiated for and
  * a card is never handed a height it would have to refuse at launch. */
@@ -492,6 +509,34 @@ static const RadKernelInfo kKernels[] = {
                    r2d_rad_moe_gemm_w4nl64i8, nullptr,
                    r2d_rad_layout_moe_w4nl, r2d_rad_relayout_moe_w4nl,
                    nullptr, r2d_rad_unrelayout_moe_w4nl),
+
+#if defined(R2D_HAVE_GGML)
+    ROW_DEV_NOTUNE("r2d_moe_gemm_ggml_qk256", "moe_gemm_ggml", "moe",
+                   "RDNA2 wave32 grouped expert GEMM over llama.cpp 256-value GGUF super-blocks "
+                   "(iq1_s, iq2_xxs, iq3_xxs, q5_K, q6_K) and the f32 logical form: one segment "
+                   "of an expert's run a block against 32 output columns, 8 lanes per column "
+                   "decoding the 8 units of each super-block against LDS-staged bf16 activations",
+                   "dtype=bf16, type in q5_K/q6_K/iq2_xxs/iq1_s/iq3_xxs, K a multiple of 256, "
+                   "any M, N, n_expert <= 65536, top_k, a_order token or sorted",
+                   "bf16 a, native GGUF-block (or f32 logical) expert table w, i32 sorted_tok and "
+                   "expert_offset -> bf16 y; dequantised to f32 per llama.cpp, f32 accumulate",
+                   R2D_PRIO, cMoeGemmGgml256,
+                   r2d_rad_moe_gemm_ggml, nullptr,
+                   r2d_rad_layout_ggml, r2d_rad_relayout_ggml,
+                   r2d_shape_moe_gemm_ggml, r2d_rad_unrelayout_ggml),
+
+    ROW_DEV_NOTUNE("r2d_moe_gemm_ggml_qk32", "moe_gemm_ggml", "moe",
+                   "RDNA2 wave32 grouped expert GEMM over llama.cpp 32-value GGUF blocks "
+                   "(q8_0, iq4_nl) and the f32 logical form",
+                   "dtype=bf16, type in q8_0/iq4_nl, K a multiple of 32, any M, N, "
+                   "n_expert <= 65536, top_k, a_order token or sorted",
+                   "bf16 a, native GGUF-block (or f32 logical) expert table w, i32 sorted_tok and "
+                   "expert_offset -> bf16 y; dequantised to f32 per llama.cpp, f32 accumulate",
+                   R2D_PRIO, cMoeGemmGgml32,
+                   r2d_rad_moe_gemm_ggml, nullptr,
+                   r2d_rad_layout_ggml, r2d_rad_relayout_ggml,
+                   r2d_shape_moe_gemm_ggml, r2d_rad_unrelayout_ggml),
+#endif
 
     ROW_DEV_NOTUNE("r2d_attn_paged_h64", "attn_paged", "attn",
                    "RDNA2 wave32 paged attention, head 64: one wave a (row, head), online softmax, "

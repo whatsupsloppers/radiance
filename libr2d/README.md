@@ -61,6 +61,7 @@ tile is loaded by the lanes that read it, behind a barrier.
 | `moe_gemm_q` | `r2d_moe_gemm_q_i8` | `dtype=i8a8h`/`i8a8`, `group=128`, `a_group` 128 or 256, any `M`, `N`, `K`, `n_expert <= 65536`, `top_k`, `parts`, both `a_order` readings; int8 codes both sides, one f32 activation scale a (row, `a_group`) and one bf16 weight scale a (row, 128) per expert, two parity tables |
 | `moe_gemm_q` | `r2d_moe_gemm_q_iqr` | `dtype=i8a8h`, `group=128`, `a_group` 128 or 256, `K % 128 == 0`, `N % 16 == 0` (and whole trellis runs), `n_expert <= 512`, `parts`, both `a_order` readings; IQR computed trellis (`tcq_code=mad`, `L=15/16`, `B=2..6`) under one f32 row scale times one f32 per-128 block factor, distinguished from `r2d_moe_gemm_q_i8` by layout hook |
 | `moe_gemm_q` | `r2d_moe_gemm_q_w4nl` | `dtype=w4nl64a8i8h`, `a_group` 64, 128 or 256, `K % 64 == 0`, `N % 16 == 0`, `n_expert <= 65536`, `parts`, both `a_order` readings; w4nl u4 codebook approximated on the nearest int8 level set (`v_dot4_i32_i8`) with per-64 E4M3 scales and one f32 second-level scale |
+| `moe_gemm_ggml` | `r2d_moe_gemm_ggml_qk256` / `_qk32` | `dtype=bf16`, `type` in `iq1_s`/`iq2_xxs`/`iq3_xxs`/`q5_K`/`q6_K` (`K % 256 == 0`) or `q8_0`/`iq4_nl` (`K % 32 == 0`), any `M`, `N`, `n_expert <= 65536`, both `a_order` readings; DeepSeek-V4.1 GGUF-block experts (and f32 logical form) |
 | `router_gemm_topk_scatter` | `r2d_router_gemm_topk_scatter_bf16` | `dtype=bf16`, `M <= 64`, `n_expert <= 512`, `top_k <= 32`; the router product, the selection and the sort as one op |
 
 
@@ -201,6 +202,11 @@ The rest of Qwen4's graph -- the gated residual (`hc_enter`/`hc_write`/`hc_read`
 its QSA block scores and its ternary `w2a8` draft head -- has no row here, which is the shape of
 the case this set was narrowed to: a second card that holds and computes routed experts, beside a
 rank card that serves everything else.
+
+A fifth family, DeepSeek-V4.1-Flash (`deepseek41` GGUF-block routed experts: `iq1_s`, `iq2_xxs`,
+`iq3_xxs`, `iq4_nl`, `q5_K`, `q6_K`, `q8_0`), declares its routed experts through
+`r2d_moe_gemm_ggml_qk256` and `r2d_moe_gemm_ggml_qk32`, sharing `r2d_moe.h`'s EP-split run tiling
+and `libref`/`libr4d`'s `"ggml_<type>"` native block layout.
 
 What is still worth a row:
 
