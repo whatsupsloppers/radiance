@@ -35,27 +35,30 @@ void snapshot_from(const SchedMetrics& m, LiveSnapshot* out) {
 
 namespace {
 
-/* Tier -> colour, in rad::Tier order: VRAM, HostPinned, HostPageable, SSD, Mapped. Green is
- * resident, red is on disk, so the plane shows at a glance where the model lives. */
+/* Tier -> colour, in rad::Tier order: VRAM, HostPinned, HostPageable, SSD, Mapped, PeerVRAM.
+ * Green is rank-resident, blue is peer-VRAM resident, red is on disk, so the plane shows at a
+ * glance where the model lives. */
 const char* tier_colour(uint8_t t) {
     switch (t) {
         case 0: return "\033[32m";   /* VRAM */
         case 1: return "\033[33m";   /* host, pinned */
         case 2: return "\033[35m";   /* host, pageable */
         case 4: return "\033[36m";   /* the container's mapping */
+        case 5: return "\033[34m";   /* peer VRAM (off-rank GPU) */
         default: return "\033[31m";  /* SSD */
     }
 }
 /* Tier names, in rad::Tier order. */
-const char* const kTierNames[kLiveTiers] = {"vram", "pinned", "host", "ssd", "mapped"};
+const char* const kTierNames[kLiveTiers] = {"vram", "pinned", "host", "ssd", "mapped", "peer_vram"};
 
 /* How slow a tier is to read, in rad::Tier order, for a column's worst tier: SSD is the slowest,
- * so it outranks the mapping though it comes first in the enum. */
-const uint8_t kTierRank[kLiveTiers] = {0, 1, 2, 4, 3};
+ * so it outranks the mapping though it comes first in the enum; peer VRAM sits right behind VRAM. */
+const uint8_t kTierRank[kLiveTiers] = {0, 2, 3, 5, 4, 1};
 
 char tier_glyph(uint8_t t) {
     switch (t) {
         case 0: return '#';
+        case 5: return '=';
         case 1: return '+';
         case 2: return '-';
         default: return '.';
@@ -247,7 +250,8 @@ std::string LiveView::render_line(const LiveSnapshot& s) const {
         for (int t = 0; t < kLiveTiers; ++t)
             o += std::string(" ") + kTierNames[t] + "=" + std::to_string(s.experts.units[t]);
         o += " resident=" + f2(s.experts.n_units
-                                   ? 100.0 * (double)s.experts.units[0] / (double)s.experts.n_units
+                                   ? 100.0 * (double)(s.experts.units[0] + s.experts.units[5]) /
+                                         (double)s.experts.n_units
                                    : 0.0) + "%";
         /* Hit rate, which residency does not imply: a plan holding most units still misses on
          * most tokens if the hot ones are outside. */

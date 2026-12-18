@@ -126,7 +126,7 @@ struct Band {
  * off the card (embed_lookup_q, libavx/avx_ngram.cpp). Under `ram` the load phase publishes a
  * copy instead: locked memory for the host gather, or pinned memory a device kernel reads over
  * the link (the zero-copy site). */
-enum class Tier { VRAM = 0, HostPinned = 1, HostPageable = 2, SSD = 3, Mapped = 4 };
+enum class Tier { VRAM = 0, HostPinned = 1, HostPageable = 2, SSD = 3, Mapped = 4, PeerVRAM = 5 };
 
 /* Where a lookup table lives: the token embedding (--embedding-placement) or an n-gram embedding
  * (--ngram-placement). Only a row lookup reads them, so a step touches M rows, never the whole
@@ -166,7 +166,7 @@ enum class Site { Device = 0, DeviceStaged = 1, DeviceZeroCopy = 2, Host = 3 };
 
 /* Size of every Tier-indexed array (report, live view, planner totals). Use it rather than a
  * literal, so a new tier cannot silently write out of bounds. */
-constexpr int kTierCount = 5;
+constexpr int kTierCount = 6;
 
 const char* tier_name(Tier t);
 const char* site_name(Site s);
@@ -1168,6 +1168,11 @@ struct Config {
      * config_parse divides it by --tp. */
     int64_t host_pool_mib = 0;
     int64_t host_headroom_mib = 4096; /* --host-headroom-mib: RAM left free for the system at startup */
+    /* GPU expert tail (--gpu-tail): off-rank GPU holding routed experts on Tier::PeerVRAM.
+     * Single device index (e.g. "0") or comma list by rank ("2,3"); empty = off. */
+    std::string gpu_tail;
+    int64_t gpu_tail_memory_mib = 0;     /* cap on tail VRAM per rank (0 = all free after headroom) */
+    int64_t gpu_tail_headroom_mib = 256; /* VRAM kept free on the tail card */
     /* File tier for weights: what fits in neither the VRAM slab nor the pinned host pool is read
      * from the container with O_DIRECT ahead of the ops that read it (a scheduled unit by the
      * exact prefetch, a routed expert a routed layer at a time). Off by default because disk

@@ -36,6 +36,7 @@
 #include "mm/media.h"
 #include "runtime/arena.h"
 #include "runtime/kvbind.h"
+#include "runtime/tail.h"
 #include "runtime/xprefetch.h"
 #include "sample/gbnf.h"
 #include "sched/scheduler.h"
@@ -2362,7 +2363,213 @@ int declare_ring_windows(KVManager& kv, const Program& prog) {
     return RAD_OK;
 }
 
+/* Compute Tier::PeerVRAM layer eligibility for one rank via the existing kernel plugin ABI:
+ * a trunk routed MoE layer is eligible when it has paired gate_up + down moe_gemm_q ops, a
+ * supported gated_had_quant_i8g op, no moe_gather_inv or moe_bias_add ops, fits the tail tile's
+ * geometry bounds, and the peer device's Registry selects layout-compatible device kernels for
+ * gate_up, down, and gated_had_quant_i8g. Returns the number of eligible layers. */
+static int peer_layer_eligibility(const Program& prog, Registry& base_reg,
+                                  const std::shared_ptr<const ResolvedPluginOptions>& opts,
+                                  int tail_device, std::vector<uint8_t>* out,
+                                  int64_t* max_embd_out = nullptr,
+                                  int64_t* max_ff_out = nullptr) {
+    out->clear();
+    if (max_embd_out) *max_embd_out = 0;
+    if (max_ff_out) *max_ff_out = 0;
+    if (tail_device < 0) return 0;
+    const int32_t n_trunk = (prog.drafter.kind != RAD_DRAFT_NONE && prog.meta.n_layers > 0)
+                                ? (int32_t)prog.meta.n_layers
+                                : -1;
+    int32_t max_layer = -1;
+    for (size_t i = 1; i < prog.weights.size(); ++i) {
+        const WeightInfo& wi = prog.weights[i];
+        if (wi.decl.access == RAD_ACCESS_CONDITIONAL && wi.decl.group.layer >= 0 &&
+            (n_trunk < 0 || wi.decl.group.layer < n_trunk))
+            max_layer = std::max(max_layer, wi.decl.group.layer);
+    }
+    if (max_layer < 0) return 0;
+
+    const int32_t n_layers = max_layer + 1;
+    out->assign((size_t)n_layers, 0);
+    std::vector<const OpInfo*> gu_op((size_t)n_layers, nullptr);
+    std::vector<const OpInfo*> dn_op((size_t)n_layers, nullptr);
+    std::vector<int> gu_cnt((size_t)n_layers, 0);
+    std::vector<int> dn_cnt((size_t)n_layers, 0);
+    std::vector<uint8_t> disqualified((size_t)n_layers, 0);
+
+    for (const OpInfo& op : prog.ops) {
+        if (op.lora_declined || op.optional_declined || op.weights.empty()) continue;
+        const rad_weight w0 = op.weights[0];
+        if (!w0 || (size_t)w0 >= prog.weights.size()) continue;
+        const WeightInfo& wi = prog.weights[(size_t)w0];
+        const int32_t l = wi.decl.group.layer;
+        if (l < 0 || l >= n_layers) continue;
+        /* Reject layers with bias, protected bf16 experts (op_pgu), or non-2-parity MoE ops. */
+        if (op.op == "moe_bias_add" || op.op == "moe_gemm" || op.op == "moe_gemm_ggml" ||
+            op.op == "moe_gemm_q_mod4" || op.op == "moe_gemm_q_sparse6") {
+            disqualified[(size_t)l] = 1;
+            continue;
+        }
+        if (op.op != "moe_gemm_q" || wi.decl.access != RAD_ACCESS_CONDITIONAL) continue;
+        long long parts = 1;
+        op.base.get_i("parts", &parts);
+        if (parts > 1) {
+            ++gu_cnt[(size_t)l];
+            if (!gu_op[(size_t)l]) gu_op[(size_t)l] = &op;
+        } else if (parts == 1) {
+            ++dn_cnt[(size_t)l];
+            if (!dn_op[(size_t)l]) dn_op[(size_t)l] = &op;
+        }
+    }
+
+    std::unique_ptr<Registry> tail_reg = base_reg.share();
+    if (opts) tail_reg->set_plugin_options(opts);
+    tail_reg->set_code_device(tail_device);
+
+    auto make_layout_filter = [&](const OpInfo& op) -> Registry::RowFilter {
+        return [&prog, &op](const KernelRow& row, const Geometry& g) -> std::string {
+            if (!row.info) return "no kernel info";
+            const RadKernelInfo* ki = row.info;
+            for (size_t k = 0; k < op.weights.size(); ++k) {
+                const rad_weight wid = op.weights[k];
+                if (!wid || (size_t)wid >= prog.weights.size()) continue;
+                const WeightInfo& w = prog.weights[(size_t)wid];
+                const int opd = k < op.weight_opd.size() ? op.weight_opd[k] : 0;
+                RadLayout L{};
+                RadTensor t[RAD_ENC_MAX_PLANES];
+                weight_planes(w, t);
+                const int st = ki->layout ? ki->layout(g.params(), g.n_params(), opd, &w.enc,
+                                                       w.sel, t, w.n_sel, &L)
+                                          : RAD_E_UNSUPPORTED;
+                if (st != RAD_LAYOUT_ANY) {
+                    const std::string tag = st == RAD_OK ? (L.tag && *L.tag ? L.tag : ki->name)
+                                                         : std::string();
+                    if ((st < 0 && st != RAD_E_UNSUPPORTED) || tag != w.layout_tag)
+                        return "layout mismatch";
+                }
+                while (k + 1 < op.weight_opd.size() && op.weight_opd[k + 1] == opd) ++k;
+            }
+            return std::string();
+        };
+    };
+
+    auto op_ok_on_tail = [&](const OpInfo& op, bool check_layout) -> bool {
+        Geometry g = op.base;
+        const Registry::RowFilter filt = check_layout ? make_layout_filter(op)
+                                                      : Registry::RowFilter{};
+        const Registry::RowFilter* fp = check_layout ? &filt : nullptr;
+        const std::vector<Band> bands =
+            tail_reg->build_bands(op.op, "M", 1, kGpuTailTileSlots, g, fp);
+        if (bands.empty()) return false;
+        for (const Band& b : bands)
+            if (!b.dom[RAD_DOMAIN_DEVICE].row) return false;
+        return true;
+    };
+
+    int n_ok = 0;
+    int64_t max_embd = 0, max_ff = 0;
+    for (int32_t l = 0; l < n_layers; ++l) {
+        const OpInfo* gu = gu_op[(size_t)l];
+        const OpInfo* dn = dn_op[(size_t)l];
+        if (!gu || !dn || disqualified[(size_t)l] ||
+            gu_cnt[(size_t)l] != 1 || dn_cnt[(size_t)l] != 1)
+            continue;
+        long long parts = 0, N0 = 0, K0 = 0, N1 = 0, DN0 = 0, DK0 = 0, n_reg = 0, top_k = 0;
+        long long ag = 128, qg = 128;
+        if (!gu->base.get_i("parts", &parts) || parts != 2) continue;
+        if (!gu->base.get_i("N", &N0) || !gu->base.get_i("K", &K0)) continue;
+        N1 = N0;
+        gu->base.get_i("N_odd", &N1);
+        if (!dn->base.get_i("N", &DN0) || !dn->base.get_i("K", &DK0)) continue;
+        if (!gu->base.get_i("n_expert", &n_reg) || !gu->base.get_i("top_k", &top_k)) continue;
+        gu->base.get_i("a_group", &ag);
+        dn->base.get_i("a_group", &qg);
+        const int64_t wq0 = N0 / parts, wq1 = N1 / parts;
+        if (wq0 <= 0 || wq0 != wq1 || K0 <= 0 || K0 != DN0 || DK0 != wq0) continue;
+        if (ag <= 0 || (K0 % ag) != 0) continue;
+        if (n_reg <= 0 || n_reg > kGpuTailMaxNe || top_k <= 0 || top_k > kGpuTailTileSlots) continue;
+        if (K0 > kGpuTailMaxEmbd || (K0 % 128) != 0) continue;
+        if (wq0 > kGpuTailMaxFf || (wq0 % 128) != 0) continue;
+
+        /* Require single-cohort 2-parity weight operands ({2,3,6,7}) covering all n_reg experts. */
+        auto op_2parity_ok = [&](const OpInfo& op) -> bool {
+            int64_t c0 = 0, s0 = 0, c1 = 0, s1 = 0;
+            for (size_t k = 0; k < op.weights.size() && k < op.weight_opd.size(); ++k) {
+                const int32_t opd = op.weight_opd[k];
+                if (opd == 2) ++c0;
+                else if (opd == 3) ++s0;
+                else if (opd == 6) ++c1;
+                else if (opd == 7) ++s1;
+                else return false;
+            }
+            return c0 + c1 == n_reg && s0 + s1 == n_reg && c0 == s0 && c1 == s1;
+        };
+        if (!op_2parity_ok(*gu) || !op_2parity_ok(*dn)) continue;
+
+        /* Find the matching gated_had_quant_i8g between gu and dn. */
+        const OpInfo* qop = nullptr;
+        for (size_t oi = (size_t)gu->index + 1; oi < (size_t)dn->index && oi < prog.ops.size(); ++oi) {
+            const OpInfo& cand = prog.ops[oi];
+            if (cand.op != "gated_had_quant_i8g") continue;
+            long long qn = 0, grp = 0;
+            if (!cand.base.get_i("n", &qn) || qn != wq0) continue;
+            if (!cand.base.get_i("group", &grp) || (grp != 128 && grp != 256) || grp != qg) continue;
+            const char* act = cand.base.get_s("act");
+            const char* dt = cand.base.get_s("dtype");
+            if (!act || (strcmp(act, "silu") != 0 && strcmp(act, "sigmoid") != 0)) continue;
+            if (!dt || strcmp(dt, "bf16") != 0) continue;
+            qop = &cand;
+            break;
+        }
+        if (!qop) continue;
+
+        /* Refuse layers whose gather reads the inverse scatter map (moe_gather_inv). */
+        bool gather_inv = false;
+        for (size_t oi = (size_t)dn->index + 1; oi < prog.ops.size(); ++oi) {
+            const std::string& nm = prog.ops[oi].op;
+            if (nm == "moe_gather_inv") { gather_inv = true; break; }
+            if (nm == "moe_gather" || nm == "moe_gemm_q" || nm == "moe_gemm_q_gated") break;
+        }
+        if (gather_inv) continue;
+
+        if (!op_ok_on_tail(*gu, true) || !op_ok_on_tail(*dn, true) || !op_ok_on_tail(*qop, false))
+            continue;
+        (*out)[(size_t)l] = 1;
+        max_embd = std::max<int64_t>(max_embd, K0);
+        max_ff   = std::max<int64_t>(max_ff, wq0);
+        ++n_ok;
+    }
+    if (max_embd_out) *max_embd_out = max_embd;
+    if (max_ff_out) *max_ff_out = max_ff;
+    return n_ok;
+}
+
+/* Compute available Tier::PeerVRAM weight budget on `tail_device` from current free VRAM,
+ * reserving GpuTail's working buffers (sized to max_embd/max_ff) plus headroom. */
+static int64_t tail_vram_budget_for(int tail_device, const Config& cfg,
+                                    int64_t max_embd = 0, int64_t max_ff = 0) {
+    if (tail_device < 0) return 0;
+    RadDeviceProps tp{};
+    if (rad_dev_props(tail_device, &tp) < 0 || tp.vram_bytes <= 0) return 0;
+    const int64_t MiB = (int64_t)1 << 20;
+    const int64_t free_b = tp.vram_free > 0 ? tp.vram_free : tp.vram_bytes;
+    /* Working buffers on tail card: d_act + d_egu (ungated worst case) + d_qq + d_qs + d_yout
+     * plus 256 MiB for kernel scratch / AQL queue / driver drift, at least 512 MiB. */
+    const int64_t work_b =
+        (int64_t)kGpuTailTileSlots * (max_embd + (max_embd / 32) * 4 + 2 * max_ff * 2 +
+                                      max_ff + (max_ff / 128) * 4 + max_embd * 2) +
+        256LL * MiB;
+    const int64_t reserve = cfg.gpu_tail_headroom_mib * MiB + std::max<int64_t>(512LL * MiB, work_b);
+    int64_t avail = std::max<int64_t>(0, free_b - reserve);
+    if (cfg.gpu_tail_memory_mib > 0) avail = std::min(avail, cfg.gpu_tail_memory_mib * MiB);
+    return avail;
+}
+
 int Engine::plan() {
+    std::vector<std::vector<uint8_t>> peer_layers(ranks_.size());
+    std::vector<int64_t> peer_budget(ranks_.size(), 0);
+    std::vector<int64_t> peer_embd(ranks_.size(), 0);
+    std::vector<int64_t> peer_ff(ranks_.size(), 0);
     /* The budget is resolved once, for every rank, before any rank allocates. vram_budget_resolve
      * folds the smallest capacity with the largest program so one split fits every card, and
      * writes it into Config; per-rank resolution would let rank 1 measure a card rank 0 already
@@ -2561,13 +2768,43 @@ int Engine::plan() {
             late_lazy_bytes_ = std::max(late_lazy_bytes_, lazy);
             facts.push_back(f);
         }
-        /* The pinned host pool is the experts' other home, less the file tier's staging, which
-         * Planner::plan takes first. A host-placed embedding has its own room
-         * (Config::embedding_host_mib). With --weights-disk-tier on, routed experts past VRAM and
-         * the host pool stream from the container a layer at a time, so VRAM needs at most the
-         * file stager's two layer buffers (file_stage_vram), not every spilling expert. */
+        /* Tier::PeerVRAM (--gpu-tail): probe which routed trunk layers the peer card can execute
+         * with compatible weight layouts, and compute the current peer VRAM weight budget. */
+        const char* p2p_env = getenv("RADIANCE_GPU_TAIL_P2P");
+        const char* chk_env = getenv("RADIANCE_GPU_TAIL_CHECK");
+        const bool want_gt_p2p = !(chk_env && atoi(chk_env) > 0) &&
+                                 (!p2p_env || atoi(p2p_env) != 0);
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            if (ranks_[i]->tail_device < 0) continue;
+            const int n_ok = peer_layer_eligibility(ranks_[i]->program, *reg_, plugin_options_,
+                                                    ranks_[i]->tail_device, &peer_layers[i],
+                                                    &peer_embd[i], &peer_ff[i]);
+            if (n_ok > 0) {
+                ranks_[i]->tail_vram_budget =
+                    tail_vram_budget_for(ranks_[i]->tail_device, cfg_, peer_embd[i], peer_ff[i]);
+                peer_budget[i] = ranks_[i]->tail_vram_budget;
+                if (peer_budget[i] > 0 && want_gt_p2p && peer_embd[i] > 0 &&
+                    rad_dev_peer_access(ranks_[i]->tail_device, ranks_[i]->device) == 1) {
+                    /* Budget rank-side P2P output plane + control word ahead of VRAM split. */
+                    facts[i].staging += (int64_t)kGpuTailTileSlots * peer_embd[i] * 2 + (1LL << 20);
+                }
+                RAD_INFO("gpu tail: rank %d -> card %d: %d routed layer(s) eligible, peer VRAM "
+                         "weight budget %s", ranks_[i]->index, ranks_[i]->tail_device, n_ok,
+                         humanb(peer_budget[i]).c_str());
+            } else {
+                ranks_[i]->tail_vram_budget = 0;
+                RAD_WARN("gpu tail: rank %d -> card %d: no routed trunk layer has layout-compatible "
+                         "device kernels on the peer card; Tier::PeerVRAM is off for this rank",
+                         ranks_[i]->index, ranks_[i]->tail_device);
+            }
+        }
+        /* The pinned host pool and peer VRAM (--gpu-tail) are the experts' other homes, less the
+         * file tier's staging, which Planner::plan takes first. A host-placed embedding has its own
+         * room (Config::embedding_host_mib). With --weights-disk-tier on, routed experts past VRAM,
+         * peer VRAM, and the host pool stream from the container a layer at a time, so VRAM needs
+         * at most the file stager's two layer buffers (file_stage_vram), not every spilling expert. */
         for (size_t i = 0; i < facts.size(); ++i) {
-            int64_t room = cfg_.host_pool_mib * ((int64_t)1 << 20);
+            int64_t room = cfg_.host_pool_mib * ((int64_t)1 << 20) + peer_budget[i];
             if (cfg_.weights_disk_tier)
                 room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
             const int64_t eff_room = std::max<int64_t>(room, 0);
@@ -2672,6 +2909,11 @@ int Engine::plan() {
             for (size_t i = 0; i < facts.size(); ++i) {
                 RadDeviceProps props{};
                 if (rad_dev_props(ranks_[i]->device, &props) >= 0) facts[i].free = props.vram_free;
+                if (peer_budget[i] > 0) {
+                    ranks_[i]->tail_vram_budget =
+                        tail_vram_budget_for(ranks_[i]->tail_device, cfg_, peer_embd[i], peer_ff[i]);
+                    peer_budget[i] = ranks_[i]->tail_vram_budget;
+                }
             }
             decide("vram claim", humanb(grant.common),
                    fmt("granted by the fleet: needs %s, could use %s", humanb(ask.need).c_str(),
@@ -2725,7 +2967,7 @@ int Engine::plan() {
                 const int64_t add = align_up(draft_max, MiB) / MiB;
                 cfg_.host_pool_mib += add;
                 for (size_t i = 0; i < facts.size(); ++i) {
-                    int64_t room = cfg_.host_pool_mib * MiB;
+                    int64_t room = cfg_.host_pool_mib * MiB + peer_budget[i];
                     if (cfg_.weights_disk_tier)
                         room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
                     const int64_t eff_room =
@@ -3066,6 +3308,11 @@ int Engine::plan() {
         in.container = file_ != nullptr;
         in.file_relayout = file_ != nullptr;
         in.host_backend = device_is_host();
+        if (peer_budget[(size_t)r->index] > 0) {
+            in.peer_vram_bytes = peer_budget[(size_t)r->index];
+            in.peer_layers     = &peer_layers[(size_t)r->index];
+            in.peer_movable    = true;
+        }
         Planner planner(in);
         s = planner.plan(&r->plan);
         if (cfg_.debug_placement || s < 0)
@@ -3078,11 +3325,18 @@ int Engine::plan() {
                    r->plan.strategy_why.empty() ? std::string("as asked") : r->plan.strategy_why);
             const int64_t host = r->plan.totals.bytes[(int)Tier::HostPinned] +
                                  r->plan.totals.bytes[(int)Tier::HostPageable];
+            const int64_t peer = r->plan.totals.bytes[(int)Tier::PeerVRAM];
             decide("weights by tier",
-                   fmt("VRAM %s, host pool %s, container on disk %s, mapped %s (rank 0)",
-                       humanb(r->plan.totals.bytes[(int)Tier::VRAM]).c_str(), humanb(host).c_str(),
-                       humanb(r->plan.totals.bytes[(int)Tier::SSD]).c_str(),
-                       humanb(r->plan.totals.bytes[(int)Tier::Mapped]).c_str()),
+                   peer > 0
+                       ? fmt("VRAM %s, peer VRAM %s, host pool %s, container on disk %s, mapped %s (rank 0)",
+                             humanb(r->plan.totals.bytes[(int)Tier::VRAM]).c_str(),
+                             humanb(peer).c_str(), humanb(host).c_str(),
+                             humanb(r->plan.totals.bytes[(int)Tier::SSD]).c_str(),
+                             humanb(r->plan.totals.bytes[(int)Tier::Mapped]).c_str())
+                       : fmt("VRAM %s, host pool %s, container on disk %s, mapped %s (rank 0)",
+                             humanb(r->plan.totals.bytes[(int)Tier::VRAM]).c_str(), humanb(host).c_str(),
+                             humanb(r->plan.totals.bytes[(int)Tier::SSD]).c_str(),
+                             humanb(r->plan.totals.bytes[(int)Tier::Mapped]).c_str()),
                    r->plan.forced_host_used > 0
                        ? fmt("the host pool holds the %s the placement flags put there (the token "
                              "embedding, the encoder towers, the drafter's experts) beside the "
@@ -3224,11 +3478,13 @@ void Engine::seal_base_weights() {
      * normal parking copies. The mover refills weights at their current residency on return.
      * A future in-place weight merge must opt its modified weights out of owner refill: dirty
      * invalidation alone cannot preserve a value that differs from the container. */
-    for (auto& r : ranks_)
+    for (auto& r : ranks_) {
         if (char* base = static_cast<char*>(r->pools.weights().base())) {
             dev_page_seal(base);
             if (file_) dev_page_refilled(base);
         }
+        r->mover.seal_peer_weights(file_ != nullptr);
+    }
 }
 
 int Engine::start() {
@@ -3353,11 +3609,56 @@ int Engine::start() {
         r->device = devs[i];
         ranks_.push_back(std::move(r));
     }
+    if (!cfg_.gpu_tail.empty()) {
+        if (device_is_host()) {
+            RAD_ERR("gpu tail: --gpu-tail is not supported on the host backend");
+            return RAD_E_UNSUPPORTED;
+        }
+        const int n_dev = rad_dev_count();
+        if (n_dev < 0) return n_dev;
+        for (int i = 0; i < cfg_.tp; ++i) {
+            const int td = tail_device_of(cfg_.gpu_tail, i);
+            if (td < 0) {
+                RAD_ERR("gpu tail: --gpu-tail '%s' has no valid device ordinal for rank %d "
+                        "(pass one ordinal for --tp 1 or a comma list of %d ordinals)",
+                        cfg_.gpu_tail.c_str(), i, cfg_.tp);
+                return RAD_E_INVAL;
+            }
+            if (td >= n_dev) {
+                RAD_ERR("gpu tail: --gpu-tail device %d for rank %d is out of range (0..%d)",
+                        td, i, n_dev - 1);
+                return RAD_E_INVAL;
+            }
+            for (int j = 0; j < cfg_.tp; ++j) {
+                if (devs[j] == td) {
+                    RAD_ERR("gpu tail: card %d is already rank %d's serving device; --gpu-tail "
+                            "must name an off-rank GPU", td, j);
+                    return RAD_E_INVAL;
+                }
+            }
+            for (int j = 0; j < i; ++j) {
+                if (ranks_[(size_t)j]->tail_device == td) {
+                    RAD_ERR("gpu tail: card %d is assigned as tail for both rank %d and rank %d",
+                            td, j, i);
+                    return RAD_E_INVAL;
+                }
+            }
+            RadDeviceProps tp{};
+            if (const int st = rad_dev_props(td, &tp); st < 0 || tp.vram_bytes <= 0) {
+                RAD_ERR("gpu tail: card %d is unusable: %s", td, rad_dev_last_error());
+                return st < 0 ? st : RAD_E_UNSUPPORTED;
+            }
+            ranks_[(size_t)i]->tail_device = td;
+            ranks_[(size_t)i]->tail_vram_budget = tail_vram_budget_for(td, cfg_);
+        }
+    }
     /* A single-rank engine can occupy wave slots on one of a peer engine's collective cards.
-     * Claim every engine's cards before it creates any work on them. The backend records the
-     * claim before draining outstanding work, so teardown also releases it on a drain failure. */
+     * Claim every engine's cards (rank + tail) before it creates any work on them. The backend
+     * records the claim before draining outstanding work, so teardown also releases it on a drain
+     * failure. */
+    claimed_cards_ = all_devices();
     cards_claimed_ = true;
-    const int cs = rad_dev_cards_claim(devs.data(), cfg_.tp, 1);
+    const int cs = rad_dev_cards_claim(claimed_cards_.data(), (int)claimed_cards_.size(), 1);
     if (cs < 0) {
         RAD_ERR("device: the ranks' cards could not be claimed: %s", rad_strerror(cs));
         return cs;

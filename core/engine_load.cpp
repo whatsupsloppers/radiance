@@ -1731,6 +1731,24 @@ int Engine::load_weights() {
     std::vector<StagedWeight> staged;
     int64_t n_out = 0;      /* destination overruns reported, capped */
 
+    /* Device list for sweep_container: rank devices at indices 0..ranks_.size()-1 so LoadRun::rank
+     * matches r->index for rank weights, followed by distinct off-rank peer devices (--gpu-tail). */
+    std::vector<int> devices;
+    devices.reserve(ranks_.size() * 2);
+    for (auto& r : ranks_) devices.push_back(r->device);
+    std::vector<int> tail_dev_slot(ranks_.size(), -1);
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        const int td = ranks_[ri]->tail_device;
+        if (td < 0) continue;
+        auto it = std::find(devices.begin(), devices.end(), td);
+        if (it == devices.end()) {
+            tail_dev_slot[ri] = (int)devices.size();
+            devices.push_back(td);
+        } else {
+            tail_dev_slot[ri] = (int)(it - devices.begin());
+        }
+    }
+
     /* ============================================================== the walk */
     for (auto& r : ranks_) {
         LogRank lr(r->index);
@@ -1748,6 +1766,7 @@ int Engine::load_weights() {
         /* Copyless-resident experts: keep a host copy of every movable expert for life, so a
          * demotion is a copyless drop (no D2H). --copyless-residents. */
         mc.copyless_residents = cfg_.copyless_residents;
+        mc.peer_device = r->tail_device;
         RAD_TRY(r->mover.init(r->program, r->plan, mc, &r->pools));
         /* What the mover took, before the first copy. Its slabs are allocated in init, so the pool
          * is as full as it will get; a load stopping with zero free is a placement failure, not
@@ -1969,9 +1988,20 @@ int Engine::load_weights() {
 
             /* Host-pool destinations stay a memcpy. The pool is pinned and device-mapped
              * (core/mem/pools.cpp), but an async host-to-host copy on this stack is the same memcpy
-             * behind a stream, not a DMA, so streaming it would not overlap it with reads. */
-            const bool dev = w.tier == Tier::VRAM;
-            if (dev && !dst_fits(slot->ptr, w.stored_bytes, w.name.c_str())) return RAD_E_STATE;
+             * behind a stream, not a DMA, so streaming it would not overlap it with reads.
+             * Tier::PeerVRAM streams directly to the off-rank peer GPU via its sweep stream. */
+            const bool peer = w.tier == Tier::PeerVRAM;
+            const bool dev = w.tier == Tier::VRAM || peer;
+            const int dst_dev = peer ? r->tail_device : r->device;
+            const int dst_slot = peer ? tail_dev_slot[(size_t)r->index] : r->index;
+            if (w.tier == Tier::VRAM && !dst_fits(slot->ptr, w.stored_bytes, w.name.c_str()))
+                return RAD_E_STATE;
+            if (peer && !r->mover.peer_contains(slot->ptr, w.stored_bytes)) {
+                RAD_ERR("rank %d: '%s' writes %lld bytes at %p, outside the peer VRAM pool on card %d",
+                        r->index, w.name.c_str(), (long long)w.stored_bytes, slot->ptr,
+                        r->tail_device);
+                return RAD_E_STATE;
+            }
 
             /* This rank's share of the selected planes (format/share.h). */
             PlaneShare sh[RAD_ENC_MAX_PLANES];
@@ -1991,7 +2021,7 @@ int Engine::load_weights() {
                 StagedWeight sw;
                 sw.prog = &r->program;
                 sw.wi = i;
-                sw.device = r->device;
+                sw.device = dst_dev;
                 sw.dst = (uint8_t*)slot->ptr;
                 sw.dev = dev;
                 total += sw.lay_out_planes(sh, w.n_sel);
@@ -2023,7 +2053,7 @@ int Engine::load_weights() {
                 continue;
             }
 
-            RAD_TRY(plan_container_weight(*file_, *e, r->program, i, sh, r->index, r->device,
+            RAD_TRY(plan_container_weight(*file_, *e, r->program, i, sh, dst_slot, dst_dev,
                                           (uint8_t*)slot->ptr, dev, runs, staged, &total));
             ++n_loaded;
         }
@@ -2047,9 +2077,6 @@ int Engine::load_weights() {
     }
 
     /* ============================================================== the sweep */
-    std::vector<int> devices;
-    devices.reserve(ranks_.size());
-    for (auto& r : ranks_) devices.push_back(r->device);
     int64_t read_bytes = 0;
     int64_t staged_bytes = 0;
     for (const StagedWeight& sw : staged) staged_bytes += sw.in_bytes;
@@ -2133,21 +2160,44 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
     std::vector<LoadRun> runs;
     std::vector<StagedWeight> staged;
     int64_t total = 0, n_weights = 0;
-    /* Each rank's stretches, sorted: the overlap test, and the clip every write of the refill
-     * keeps to, so a weight that runs past them leaves the memory beyond alone (not this
-     * refill's: on the card already, or a parked chunk with nothing mapped at it). Not resized
-     * once filled: the staged weights point into it. */
-    std::vector<std::vector<std::pair<uint8_t*, uint8_t*>>> clips(ranks_.size());
+    std::vector<int> devices;
+    devices.reserve(ranks_.size() * 2);
+    for (auto& r : ranks_) devices.push_back(r->device);
+    std::vector<int> tail_dev_slot(ranks_.size(), -1);
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        const int td = ranks_[ri]->tail_device;
+        if (td < 0) continue;
+        auto it = std::find(devices.begin(), devices.end(), td);
+        if (it == devices.end()) {
+            tail_dev_slot[ri] = (int)devices.size();
+            devices.push_back(td);
+        } else {
+            tail_dev_slot[ri] = (int)(it - devices.begin());
+        }
+    }
+    /* Each rank's stretches (rank device at 2*ri, peer tail device at 2*ri+1), sorted: the overlap
+     * test, and the clip every write of the refill keeps to, so a weight that runs past them leaves
+     * the memory beyond alone (not this refill's: on the card already, or a parked chunk with
+     * nothing mapped at it). Not resized once filled: the staged weights point into it. */
+    std::vector<std::vector<std::pair<uint8_t*, uint8_t*>>> clips(ranks_.size() * 2);
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         auto& r = ranks_[ri];
         LogRank lr(r->index);
         RAD_TRY(rad_dev_set(r->device));
-        std::vector<std::pair<uint8_t*, uint8_t*>>& on = clips[ri];
-        for (const PageSpan& s : spans)
-            if (s.device == r->device) on.push_back({ (uint8_t*)s.p, (uint8_t*)s.p + s.bytes });
-        if (on.empty()) continue;
-        std::sort(on.begin(), on.end());
-        auto touches = [&](const uint8_t* lo, int64_t n) {
+        std::vector<std::pair<uint8_t*, uint8_t*>>& on_rank = clips[2 * ri];
+        std::vector<std::pair<uint8_t*, uint8_t*>>& on_peer = clips[2 * ri + 1];
+        for (const PageSpan& s : spans) {
+            if (s.device == r->device)
+                on_rank.push_back({ (uint8_t*)s.p, (uint8_t*)s.p + s.bytes });
+            else if (r->tail_device >= 0 && s.device == r->tail_device)
+                on_peer.push_back({ (uint8_t*)s.p, (uint8_t*)s.p + s.bytes });
+        }
+        if (on_rank.empty() && on_peer.empty()) continue;
+        std::sort(on_rank.begin(), on_rank.end());
+        std::sort(on_peer.begin(), on_peer.end());
+        auto touches = [](const std::vector<std::pair<uint8_t*, uint8_t*>>& on,
+                          const uint8_t* lo, int64_t n) {
+            if (on.empty()) return false;
             auto it = std::upper_bound(on.begin(), on.end(),
                                        std::make_pair(const_cast<uint8_t*>(lo + n), const_cast<uint8_t*>(lo + n)));
             return it != on.begin() && std::prev(it)->second > lo;
@@ -2160,7 +2210,12 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
              * a unit the park dropped from the slab no longer owns that slot. */
             const WeightSlot* slot = r->mover.residency()->lookup((rad_weight)i);
             const uint8_t* at = slot ? (const uint8_t*)slot->ptr : nullptr;
-            if (!at || !touches(at, w.stored_bytes)) continue;
+            if (!at) continue;
+            const bool on_p = r->tail_device >= 0 && r->mover.peer_contains(at, w.stored_bytes);
+            const auto& on = on_p ? on_peer : on_rank;
+            if (!touches(on, at, w.stored_bytes)) continue;
+            const int dst_dev = on_p ? r->tail_device : r->device;
+            const int dst_slot = on_p ? tail_dev_slot[ri] : r->index;
             /* --weight-sidecar: a weight the sidecar stood in for at load is refilled from the sidecar too. */
             const RadFileEntry* se = side_ ? side_->find(w.source) : nullptr;
             const RadFileEntry* e = se ? nullptr : file_->find(w.source);
@@ -2184,7 +2239,7 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
                 StagedWeight sw;
                 sw.prog = &r->program;
                 sw.wi = i;
-                sw.device = r->device;
+                sw.device = dst_dev;
                 sw.dst = const_cast<uint8_t*>(at);
                 sw.dev = !host_only;
                 sw.clip = &on;
@@ -2202,7 +2257,7 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
                 continue;
             }
             const size_t run0 = runs.size(), staged0 = staged.size();
-            RAD_TRY(plan_container_weight(*file_, *e, r->program, i, sh, r->index, r->device,
+            RAD_TRY(plan_container_weight(*file_, *e, r->program, i, sh, dst_slot, dst_dev,
                                           const_cast<uint8_t*>(at), !host_only, runs, staged, &total));
             if (staged.size() > staged0) staged.back().clip = &on;
             /* A run stored as is keeps to the clip: its rows, or the parts of them, inside it. */
@@ -2235,8 +2290,6 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
             ++n_weights;
         }
     }
-    std::vector<int> devices;
-    for (auto& r : ranks_) devices.push_back(r->device);
     if (host_only) {
         /* This optional batch owns at most 2 GiB of inputs in total (no mapped input arena or
          * per-worker gather scratch), 1 GiB of serialized partial-output scratch, and eight

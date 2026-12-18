@@ -427,10 +427,20 @@ void History::fleet_sample(const json& fleet, double t, std::string body) {
     if (const json* c = member(fleet, "cards"); c && c->is_array()) cards_ = *c;
     model_cards_.clear();
     if (const json* ms = member(fleet, "models"); ms && ms->is_array())
-        for (const json& m : *ms)
-            if (const json* on = member(m, "cards"); on && on->is_array())
-                for (const json& x : *on)
-                    if (x.is_number()) model_cards_[text(m, "id")].push_back(std::to_string(x.get<long long>()));
+        for (const json& m : *ms) {
+            const std::string mid = text(m, "id");
+            auto add = [&](const char* key) {
+                if (const json* on = member(m, key); on && on->is_array())
+                    for (const json& x : *on)
+                        if (x.is_number()) {
+                            const std::string cs = std::to_string(x.get<long long>());
+                            auto& dst = model_cards_[mid];
+                            if (std::find(dst.begin(), dst.end(), cs) == dst.end()) dst.push_back(cs);
+                        }
+            };
+            add("cards");
+            add("tail_cards");
+        }
     fleet_live_ = std::move(body);
 }
 

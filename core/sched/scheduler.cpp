@@ -1,6 +1,7 @@
 /* scheduler.cpp -- one decision per step. See scheduler.h for the shape and spec §7.1 for why.
  */
 #include "scheduler.h"
+#include "runtime/tail.h"
 #include "mem/parcel.h"
 #include "mm/processor.h"
 
@@ -2869,6 +2870,18 @@ const RadBatch* Scheduler::step(int* status) {
         }
         span_now_ = lone;
         if (!lone) budget = geo_.shared_tok;
+    }
+
+    /* Cap prefill chunks to the off-rank GPU tail's mailbox tile (both rows and rows * top_k
+     * slots) so routed layers never exceed the tail tile and fall back to host/rank execution. */
+    if (!cfg_.gpu_tail.empty()) {
+        int64_t tile = kGpuTailTileRows;
+        const int64_t k = geo_.top_k;
+        if (k > 0)
+            tile = std::min<int64_t>(tile, std::max<int64_t>(1, (int64_t)kGpuTailTileSlots / k));
+        if (geo_.quantum > 1 && tile >= geo_.quantum)
+            tile = (tile / geo_.quantum) * geo_.quantum;
+        budget = std::min(budget, tile);
     }
 
     /* A mixed step takes drafts like any other: the linear blocks run the recurrent path over its

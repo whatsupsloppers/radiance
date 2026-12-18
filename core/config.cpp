@@ -850,6 +850,45 @@ const std::vector<ConfigOpt>& config_opts() {
                 "host RAM to leave free for the system when radiance\n"
                 "                                    pins its host memory at startup (default 4096)",
                 &Config::host_headroom_mib, 0, INT64_MAX / ((int64_t)1 << 20)),
+        opt_custom("--gpu-tail", "DEV",
+                "off-rank GPU holding routed experts on Tier::PeerVRAM: one\n"
+                "                                    device ordinal or a comma list indexed by rank (empty = off)",
+                [](const char* f, const char* v, Config* c, ParseCtx*) {
+                    if (!v || !*v) { c->gpu_tail.clear(); return true; }
+                    const std::string s(v);
+                    size_t pos = 0;
+                    int count = 0;
+                    uint64_t seen = 0;
+                    while (pos <= s.size()) {
+                        size_t end = s.find(',', pos);
+                        if (end == std::string::npos) end = s.size();
+                        if (end <= pos) { RAD_ERR("%s: empty device entry in '%s'", f, v); return false; }
+                        int64_t d = -1;
+                        if (!parse_int(f, s.substr(pos, end - pos).c_str(), 0, 63, &d)) return false;
+                        if (++count > 16) {
+                            RAD_ERR("%s: at most 16 rank entries are supported, got '%s'", f, v);
+                            return false;
+                        }
+                        if (seen & ((uint64_t)1 << d)) {
+                            RAD_ERR("%s: card %lld is listed twice; each rank needs a card of its own",
+                                    f, (long long)d);
+                            return false;
+                        }
+                        seen |= (uint64_t)1 << d;
+                        if (end == s.size()) break;
+                        pos = end + 1;
+                    }
+                    c->gpu_tail = s;
+                    return true;
+                },
+                [](const Config& c) { return c.gpu_tail.empty() ? std::string("off") : c.gpu_tail; }),
+        opt_int_z("--gpu-tail-memory-mib", "N",
+                "cap on Tier::PeerVRAM per rank in MiB (0 = all free VRAM\n"
+                "                                    after --gpu-tail-headroom-mib)",
+                &Config::gpu_tail_memory_mib, 0, INT64_MAX / ((int64_t)1 << 20), "0 (what fits)"),
+        opt_int("--gpu-tail-headroom-mib", "N",
+                "VRAM to keep free on the GPU tail card in MiB (default 256)",
+                &Config::gpu_tail_headroom_mib, 0, (int64_t)1 << 20),
         opt_custom("--embedding-placement", "WHERE",
                 "ram (default) | vram: where the token embedding lives. ram\n"
                 "                                    pins it in host memory beside --host-pool-mib, read over the\n"

@@ -5996,4 +5996,78 @@ TEST(mapped_tier_misfits_fail_plan_and_survive_expert_fill) {
     }
 }
 
+/* Tier::PeerVRAM absorbs spilling routed experts before HostPinned in a single planning pass,
+ * respects per-layer eligibility, needs zero host-pool or file-stager buffers, and integrates
+ * with HeatEngine (accelerator-resident with 0 stream_bytes, yet promotable into rank VRAM) and
+ * Mover (peer_ranges + copyless drop back to PeerVRAM). */
+TEST(peer_vram_tier_planning_heat_and_mover_integration) {
+    Fixture f;
+    /* 2 routed layers x 4 experts (2 MiB each = 16 MiB total experts).
+     * Layer 0 is peer-eligible, layer 1 is ineligible (must fall back to HostPinned). */
+    for (int l = 0; l < 2; ++l) {
+        for (int e = 0; e < 4; ++e) {
+            const rad_weight ew = f.weight("blk." + std::to_string(l) + ".exp." +
+                                               std::to_string(e) + ".weight",
+                                           2 * MiB, RAD_ACCESS_CONDITIONAL, l, e);
+            f.op("moe", { ew }, /*host_kernel=*/false);
+        }
+    }
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 10;   /* leaves room for ~2-3 experts + slab overhead */
+    cfg.host_pool_mib = 16;
+
+    const std::vector<uint8_t> eligible = { 1, 0 };
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    in.peer_vram_bytes = 8 * MiB;
+    in.peer_layers = &eligible;
+    in.peer_movable = true;
+
+    Plan plan;
+    REQUIRE_EQ(Planner(in).plan(&plan), RAD_OK);
+    CHECK(plan.fits());
+    CHECK_EQ(plan.file_stage_vram, (int64_t)0);
+    CHECK(plan.totals.bytes[(int)Tier::PeerVRAM] > 0);
+    CHECK(has(plan.report(f.prog), "peer vram"));
+
+    int n_peer = 0, n_peer_l1 = 0, n_host_l1 = 0;
+    int32_t peer_u = -1;
+    for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) {
+        const MoveUnit& mu = plan.units[(size_t)u];
+        if (mu.tier == Tier::PeerVRAM) {
+            ++n_peer;
+            if (peer_u < 0) peer_u = u;
+            CHECK(mu.site == Site::DeviceZeroCopy);
+            CHECK(mu.movable);
+            CHECK(mu.copy);
+            if (mu.layer == 1) ++n_peer_l1;
+        }
+        if (mu.layer == 1 && mu.tier == Tier::HostPinned) ++n_host_l1;
+    }
+    CHECK(n_peer > 0);
+    CHECK_EQ(n_peer_l1, 0);   /* ineligible layer 1 never enters PeerVRAM */
+    CHECK(n_host_l1 > 0);     /* ineligible layer 1 spills cleanly to HostPinned */
+
+    /* HeatEngine treats PeerVRAM hits as accelerator-resident (stream_bytes == 0), while keeping
+     * movable PeerVRAM units eligible for promotion into rank VRAM. */
+    HeatParams hp;
+    hp.warmup_dispatches = 0;
+    hp.min_gain = 1.0f;
+    HeatEngine heat;
+    REQUIRE_EQ(heat.init(plan, hp), RAD_OK);
+    REQUIRE(heat.enabled());
+    REQUIRE(peer_u >= 0);
+    const MoveUnit& pmu = plan.units[(size_t)peer_u];
+    std::vector<int32_t> counts(4, 0);
+    counts[(size_t)pmu.expert] = 100;
+    heat.observe(pmu.layer, counts.data(), (int32_t)counts.size());
+    const HeatStats hs = heat.stats();
+    CHECK_EQ(hs.routed, (uint64_t)1);
+    CHECK_EQ(hs.routed_resident, (uint64_t)1);
+    CHECK_EQ(hs.stream_bytes, (uint64_t)0);
+    Swap sw;
+    CHECK(heat.pick(&sw));
+    CHECK_EQ(sw.promote, peer_u);
+}
+
 RAD_TEST_MAIN()

@@ -232,7 +232,7 @@ public:
     /* `host_budget` is what --host-pool-mib leaves for weights after the file tier's staging pool.
      * `file_stage_reserve` is that pool, reported so the difference is visible: the unit slots,
      * plus the read windows when a routed expert can land on the file tier. */
-    int64_t vram_budget = 0, host_budget = 0;
+    int64_t vram_budget = 0, peer_budget = 0, host_budget = 0;
     int64_t file_stage_reserve = 0;
     int64_t file_windows = 0;          /* the read windows' part of it */
     /* --embedding-placement ram and --vision-tower-placement ram: host-pool bytes each flag's units
@@ -304,6 +304,15 @@ struct PlannerInput {
      * (weight_file_relaid), so such a unit may go there too, not only one stored as it is read.
      * The engine's mover does; a caller whose mover has no relayout leaves it false. */
     bool                  file_relayout = false;
+    /* Off-rank GPU peer VRAM budget (bytes; 0 = disabled). Routed experts on eligible layers
+     * spill to Tier::PeerVRAM before HostPinned, avoiding host RAM and SSD buffers. */
+    int64_t               peer_vram_bytes = 0;
+    /* Optional per-layer eligibility mask for Tier::PeerVRAM (1 = peer device can execute this
+     * routed layer); null/empty permits any routed layer when peer_vram_bytes > 0. */
+    const std::vector<uint8_t>* peer_layers = nullptr;
+    /* True when Tier::PeerVRAM units share the rank's weight layout and can promote dynamically
+     * into rank VRAM (including elastic KV-loan slots) and drop back copylessly. */
+    bool                  peer_movable = false;
 };
 
 /* Whether a host-only unit stays in the container's mapping. On a card, always: a host kernel

@@ -30,6 +30,7 @@ const char* tier_name(Tier t) {
         case Tier::HostPageable: return "pageable";
         case Tier::SSD:          return "ssd";
         case Tier::Mapped:       return "mapped";
+        case Tier::PeerVRAM:     return "peer_vram";
     }
     return "?";
 }
@@ -554,17 +555,37 @@ namespace {
 /* The off-device fallback, in the order the planner tries it, shared by the layer and expert
  * paths so they cannot drift. */
 struct HostFall {
+    int64_t peer_used = 0;
+    int64_t peer_budget = 0;
+    const std::vector<uint8_t>* peer_layers = nullptr;
+    bool    peer_movable = false;
     int64_t host_used = 0;
     int64_t host_budget = 0;
     bool    ssd = false;
+
+    bool peer_ok(int32_t layer) const {
+        if (peer_budget <= 0 || layer < 0) return false;
+        if (!peer_layers || peer_layers->empty()) return true;
+        return (size_t)layer < peer_layers->size() && (*peer_layers)[(size_t)layer] != 0;
+    }
 
     /* Returns true and sets tier/site, or false when nothing below VRAM will take it.
      *
      * The site decides the tier: only a unit the device reads needs pinned memory. Pinned memory
      * is scarce -- past a driver-dependent total, registration returns success and leaves the
      * process broken -- so host-site weights stay pageable. Both kinds are charged to
-     * --host-pool-mib so no tier is unbudgeted. */
+     * --host-pool-mib so no tier is unbudgeted. Routed experts try Tier::PeerVRAM first when
+     * budgeted, keeping them off host RAM and off the file tier. */
     bool place(MoveUnit& mu, bool host_kernel, const char** reason) {
+        if (mu.access == RAD_ACCESS_CONDITIONAL && peer_ok(mu.layer) &&
+            peer_used + mu.slot_bytes <= peer_budget) {
+            peer_used += mu.slot_bytes;
+            mu.tier = Tier::PeerVRAM;
+            mu.site = Site::DeviceZeroCopy;
+            mu.copy = peer_movable;
+            *reason = "spilled to peer GPU VRAM";
+            return true;
+        }
         if (host_used + mu.slot_bytes <= host_budget) {
             host_used += mu.slot_bytes;
             if (host_kernel && mu.access == RAD_ACCESS_PER_TOKEN) {
@@ -696,7 +717,7 @@ int Planner::assign_layer_offload(Plan* p) {
                                   humanb(freed).c_str(), humanb(need).c_str()));
     }
 
-    HostFall fall{0, p->host_budget, ssd_};
+    HostFall fall{0, 0, nullptr, false, 0, p->host_budget, ssd_};
     int rc = RAD_OK;
     for (size_t i = cut; i < layers.size(); ++i) {
         for (MoveUnit& mu : p->units) {
@@ -761,7 +782,9 @@ int Planner::assign_expert_tiered(Plan* p) {
     /* The spare slots come out of the same weights pool as the residents, or the mover's
      * allocation would overrun it. Two passes suffice: the first pass had more room, so its
      * spare count is an upper bound for the second. */
-    HostFall fall{host_spent, p->host_budget, ssd_};
+    const int64_t peer_budget = std::max<int64_t>(in_.peer_vram_bytes, 0);
+    p->peer_budget = peer_budget;
+    HostFall fall{0, peer_budget, in_.peer_layers, in_.peer_movable, host_spent, p->host_budget, ssd_};
     int rc = RAD_OK;
     /* Preserve unfit entries already recorded before expert filling (e.g. pin_mapped or a
      * dense layer_offload fallback); each fill pass resets only its own entries. */
@@ -782,11 +805,12 @@ int Planner::assign_expert_tiered(Plan* p) {
             if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
             mu.tier = Tier::VRAM;
             mu.site = Site::Device;
+            mu.copy = false;
             mu.reason = "fits in vram";
         }
         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
         p->unfit = unfit_before;
-        fall = HostFall{host_spent, p->host_budget, ssd_};
+        fall = HostFall{0, peer_budget, in_.peer_layers, in_.peer_movable, host_spent, p->host_budget, ssd_};
         rc = RAD_OK;
 
         const bool copyless = in_.config && in_.config->copyless_residents;
@@ -831,9 +855,10 @@ int Planner::assign_expert_tiered(Plan* p) {
                 rc = RAD_E_NOMEM;
                 continue;
             }
-            /* A pooled expert is movable, since heat promotes from the pool. A file-tier one has
-             * no pool slot to promote from; the file stager reads it a layer at a time. */
-            mu.movable = p->dynamic && mu.tier != Tier::SSD;
+            /* A pooled or movable peer-VRAM expert is movable; a file-tier one has no backing pool
+             * slot to promote from. */
+            mu.movable = p->dynamic && (mu.tier == Tier::HostPinned ||
+                                        (mu.tier == Tier::PeerVRAM && in_.peer_movable));
         }
 
         /* Slots used per class, which sizes the spares. A static plan reserves no shadow slots. */
@@ -1460,6 +1485,10 @@ std::string Plan::report(const Program& prog) const {
     s += fmt("  vram weights  %12s  %12s\n",
              vram_budget > 0 ? humanb(vram_budget).c_str() : "uncapped",
              humanb(totals.bytes[(int)Tier::VRAM]).c_str());
+    if (peer_budget > 0 || totals.bytes[(int)Tier::PeerVRAM])
+        s += fmt("  peer vram     %12s  %12s\n",
+                 peer_budget > 0 ? humanb(peer_budget).c_str() : "-",
+                 humanb(totals.bytes[(int)Tier::PeerVRAM]).c_str());
     s += fmt("  host pinned   %12s  %12s\n",
              host_budget > 0 ? humanb(host_budget).c_str() : "none",
              humanb(totals.bytes[(int)Tier::HostPinned] - forced_host_used).c_str());

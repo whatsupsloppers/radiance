@@ -343,16 +343,19 @@ void HeatEngine::set_movable(int32_t unit, bool movable) {
 void HeatEngine::set_place(int32_t unit) {
     const size_t u = (size_t)unit, p = (size_t)pos_[u];
     const bool vram = tier_[u] == Tier::VRAM;
+    const bool peer = tier_[u] == Tier::PeerVRAM;
     /* Two candidate lists share rank 2/1 (heat.h): promotions rank movable units off the
-     * device; demotions rank movable -- or hot-cache -- units on it. A hot-cache unit joins
-     * only the demotion end, and only while resident. A pinned resident (main) is never a
-     * candidate to leave the card: it ranks as off-device only, so a promotion can still target
-     * it but a demotion cannot. */
+     * device (HostPinned or movable PeerVRAM); demotions rank movable -- or hot-cache -- units on
+     * it. A hot-cache unit joins only the demotion end, and only while resident. A pinned resident
+     * (main) is never a candidate to leave the card: it ranks as off-device only, so a promotion
+     * can still target it but a demotion cannot. */
     rank_as_[p] = busy_[u] ? 0u
         : vram ? ((!movable_[u] && !evictable_[u]) || pinned_[u] ? 0u : 2u)
         : (movable_[u] ? 1u : 0u);
-    routed_as_[p] = vram ? 2u : 1u;
-    miss_bytes_[p] = vram ? 0 : bytes_[u];
+    /* A PeerVRAM unit computes in place on the peer GPU rather than streaming weights over PCIe:
+     * count it as accelerator-resident for hit rate and bill zero host-stream bytes. */
+    routed_as_[p] = (vram || peer) ? 2u : 1u;
+    miss_bytes_[p] = (vram || peer) ? 0 : bytes_[u];
 }
 
 void HeatEngine::end_rebuild(size_t slot) {

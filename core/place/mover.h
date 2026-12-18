@@ -333,6 +333,8 @@ struct MoverConfig {
     /* Pinned staging buffers for file-tier reads, one class stride each; the count the planner
      * charged to --host-pool-mib. */
     int stage_slots = RAD_PLACE_FILE_STAGE_SLOTS;
+    /* Off-rank GPU holding Tier::PeerVRAM slots (-1 = disabled). */
+    int peer_device = -1;
 };
 
 /* ------------------------------------------------------------------ the loan */
@@ -653,6 +655,38 @@ public:
         return n;
     }
 
+    /* Each class's peer-VRAM pool on peer_device: [lo, hi) and unit stride. At most `max`. */
+    int peer_ranges(uint64_t* lo, uint64_t* hi, uint64_t* stride, int max) const {
+        int n = 0;
+        for (const ClassPools& cp : pools_)
+            if (cp.peer_base && cp.stride > 0 && n < max) {
+                lo[n] = (uint64_t)(uintptr_t)cp.peer_base;
+                hi[n] = lo[n] + (uint64_t)cp.peer_bytes;
+                stride[n] = (uint64_t)cp.stride;
+                ++n;
+            }
+        return n;
+    }
+    bool peer_contains(const void* p, int64_t bytes) const {
+        const uintptr_t a = (uintptr_t)p;
+        if (!a || bytes < 0) return false;
+        for (const ClassPools& cp : pools_) {
+            if (!cp.peer_base || cp.peer_bytes <= 0) continue;
+            const uintptr_t b = (uintptr_t)cp.peer_base;
+            if (a >= b && (uint64_t)(a - b) + (uint64_t)bytes <= (uint64_t)cp.peer_bytes)
+                return true;
+        }
+        return false;
+    }
+    int64_t peer_total_bytes() const {
+        int64_t t = 0;
+        for (const ClassPools& cp : pools_) t += cp.peer_bytes;
+        return t;
+    }
+    /* Seal Tier::PeerVRAM slabs so Engine::park() unmaps and refills them from the container
+     * instead of copying multi-GB peer weights out to host/disk. */
+    void seal_peer_weights(bool has_file) const;
+
     /* Where a unit's bytes are right now, as a device-visible address, or null for a file-tier
      * unit that has not been staged. */
     void* unit_base(int32_t unit) const;
@@ -800,6 +834,7 @@ private:
         Site    site = Site::Device;
         int64_t slab_slot = -1;      /* index into class slab, or -1 */
         int64_t pool_slot = -1;      /* index into class host pool, or -1 */
+        int64_t peer_slot = -1;      /* index into class peer VRAM pool, or -1 */
         int64_t static_off = -1;     /* byte offset into the static VRAM region, or -1 */
         int32_t klass = -1;
         int64_t bytes = 0;
@@ -814,10 +849,12 @@ private:
      * (KV cache stripes, arena top), so only slot_ptr() can resolve a slot index. Each lender's
      * flex slots form one segment ordered by covering loan, so any loan covers a prefix. */
     struct ClassPools {
-        SlotPool slab, pool;
+        SlotPool slab, pool, peer;
         void*    slab_base = nullptr;
         void*    pool_base = nullptr;
         void*    pool_dev = nullptr;   /* the pinned pool as the device addresses it */
+        void*    peer_base = nullptr;  /* Tier::PeerVRAM slab on peer_device */
+        int64_t  peer_bytes = 0;
         int64_t  stride = 0;
         int64_t  n_fixed = 0;          /* slots in the budgeted range; the flex ones start here */
         int64_t  n_work = 0;           /* shadow + staging: free slots the mover needs to move at all */
@@ -871,6 +908,22 @@ private:
      * second compute queue parked on an unmet barrier. */
     bool      mover_dma_ = false;
     int       device_ = -1;
+    int       peer_device_ = -1;
+    /* Asynchronous 2-hop promotion ring for Tier::PeerVRAM -> Rank VRAM (works with or without
+     * PCIe P2P while keeping peer_base as standard pageable VMem). Allocated only when movable
+     * PeerVRAM units exist. */
+    static constexpr int kPeerBounce = 4;
+    RadStream peer_stream_ = nullptr;      /* on peer_device_: copies peer_slot -> peer_bounce_ */
+    RadStream peer_h2d_stream_ = nullptr;  /* on rank device_: copies peer_bounce_ -> slab_slot */
+    char*     peer_bounce_ = nullptr;
+    int64_t   peer_bounce_stride_ = 0;
+    RadEvent  peer_ev_[kPeerBounce] = {};
+    RadEvent  peer_done_ev_[kPeerBounce] = {};
+    bool      peer_done_armed_[kPeerBounce] = {};
+    int       peer_bounce_next_ = 0;
+    bool      peer_pipe_ready_ = false;
+    int       ensure_peer_pipeline();
+    int       queue_peer_promote(void* dst, const void* peer_src, int64_t bytes, int rec);
     RadEvent  wb_ = nullptr;           /* recorded at system scope: writes the L2 back for the engine */
     RadStream const* lane1_ = nullptr; /* the compute context's second lane, null until it has one */
     int  dma_copy(const RadCopySeg* segs, const int32_t* recs, int n);

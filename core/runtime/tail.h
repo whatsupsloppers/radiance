@@ -9,9 +9,41 @@
 #include "rad_runtime.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 namespace rad {
+
+/* Shared geometry and tile bounds for the off-rank GPU tail backend (Tier::PeerVRAM). */
+constexpr int32_t kGpuTailMaxNe     = 512;
+constexpr int32_t kGpuTailMaxEmbd   = 8192;
+constexpr int32_t kGpuTailMaxFf     = 4096;
+constexpr int32_t kGpuTailTileRows  = 2048;
+constexpr int32_t kGpuTailTileSlots = 16384;
+
+/* Parse a --gpu-tail specification ("0" or comma list "2,3") for `rank`.
+ * Returns the device ordinal, or -1 if empty / out of range / invalid. */
+inline int tail_device_of(const std::string& spec, int rank) {
+    if (spec.empty() || rank < 0) return -1;
+    size_t pos = 0;
+    int idx = 0;
+    while (pos <= spec.size()) {
+        size_t end = spec.find(',', pos);
+        if (end == std::string::npos) end = spec.size();
+        if (idx == rank || (spec.find(',') == std::string::npos && rank == 0)) {
+            if (end <= pos) return -1;
+            const std::string tok = spec.substr(pos, end - pos);
+            char* ep = nullptr;
+            const long v = std::strtol(tok.c_str(), &ep, 10);
+            if (!ep || *ep != '\0' || v < 0 || v > 63) return -1;
+            return (int)v;
+        }
+        if (end == spec.size()) break;
+        pos = end + 1;
+        ++idx;
+    }
+    return -1;
+}
 
 class Ctx;
 

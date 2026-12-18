@@ -243,6 +243,8 @@ int Engine::drain_streams() {
          * quiesce below covers them too. */
         check(rank->mover.drain_dma(), "mover DMA copies");
         if (RadStream stream = rank->ctx.stream()) check(rank->ctx.quiesce(), "compute streams");
+        check(rank->ctx.tail_quiesce(), "expert tail stream");
+        rank->ctx.tail_idle();
         check(rank->mover.sync_transfers(), "expert transfers");
         check(rank->tierx.quiesce(), "KV transfer stream");
     }
@@ -326,6 +328,25 @@ std::vector<int> Engine::rank_devices() const {
     return cards;
 }
 
+std::vector<int> Engine::tail_devices() const {
+    std::vector<int> cards;
+    for (auto& r : ranks_) {
+        if (r->tail_device < 0) continue;
+        if (std::find(cards.begin(), cards.end(), r->tail_device) == cards.end())
+            cards.push_back(r->tail_device);
+    }
+    return cards;
+}
+
+std::vector<int> Engine::all_devices() const {
+    std::vector<int> cards = rank_devices();
+    for (int tc : tail_devices()) {
+        if (std::find(cards.begin(), cards.end(), tc) == cards.end())
+            cards.push_back(tc);
+    }
+    return cards;
+}
+
 /* The step loop's rest point for a park: idle, nothing issued that still runs. The streams are
  * drained before the loop answers, so the fleet may page the memory out at once. */
 void Engine::hold_point(StallWatch* watch) {
@@ -337,7 +358,7 @@ void Engine::hold_point(StallWatch* watch) {
         hold_cv_.notify_all();
         return;
     }
-    const std::vector<int> tp_cards = rank_devices();
+    const std::vector<int> tp_cards = all_devices();
     tp_gate_remove(tp_cards);
     hold_ack_.store(true, std::memory_order_release);
     /* Wake any run_quiet() caller so it does not wait for the duration of the park. */
@@ -381,7 +402,7 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
     };
     const auto t0 = clk::now();
     auto page_out = [&] {
-        TpCardPause pause(rank_devices());
+        TpCardPause pause(all_devices());
         PageOut r = req;
         r.discard_elastic = true;
         return dev_page_out(owner_, r, got);
@@ -879,7 +900,7 @@ int Engine::unpark(std::string* why) { return unpark_with(why, nullptr); }
 int Engine::page_back_in(int64_t* left) {
     std::vector<PageSpan> refill;
     {
-        TpCardPause pause(rank_devices());
+        TpCardPause pause(all_devices());
         if (const int rc = dev_page_in_begin(owner_, left, &refill); rc < 0) return rc;
     }
     /* The refill's writes wait for the begin's clears of recycled chunks, which run beside its
@@ -891,7 +912,7 @@ int Engine::page_back_in(int64_t* left) {
     std::string elastic_why;
     int irc = RAD_OK;
     {
-        TpCardPause pause(rank_devices());
+        TpCardPause pause(all_devices());
         erc = dev_page_in_elastic(owner_);
         if (erc < 0) {
             const char* w = rad_dev_last_error();
@@ -1187,7 +1208,7 @@ Engine::~Engine() {
     }
     /* Pause co-resident GPU steps on our cards while tearing down streams, pinned pools, and
      * VMem weight/KV/arena mappings so KFD never sends REMOVE_QUEUE mid-kernel on another model. */
-    const std::vector<int> teardown_cards = rank_devices();
+    const std::vector<int> teardown_cards = all_devices();
     {
         TpCardPause pause(teardown_cards);
         /* The step batch's staging, events and media buffers (BatchBuilder), freed BEFORE ctx.shutdown()
@@ -1206,8 +1227,9 @@ Engine::~Engine() {
             r->ctx.shutdown();
         }
         if (cards_claimed_) {
-            const std::vector<int> cards = rank_devices();
+            const std::vector<int> cards = claimed_cards_.empty() ? all_devices() : claimed_cards_;
             (void)rad_dev_cards_claim(cards.data(), (int)cards.size(), 0);
+            claimed_cards_.clear();
             cards_claimed_ = false;
         }
         /* The streamed groups' host mirrors are pinned outside every pool; freed after the contexts,
@@ -1737,7 +1759,7 @@ int Engine::step_loop() {
      * device; the backend's current device is thread-local and starts at device 0. */
     if (rad_dev_set(ranks_[0]->device) < 0)
         RAD_ERR("step loop: could not bind rank 0's device");
-    const std::vector<int> tp_cards = rank_devices();
+    const std::vector<int> tp_cards = all_devices();
     const TpGateActive tp_active(tp_cards);
     StepOut so;
     int idle = 0;
@@ -4305,6 +4327,17 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     } else {
         RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
         sched_.set_cvec_cast(&cvec_cast_);
+        for (auto& rk : ranks_) {
+            if (!rk->ctx.tail_on()) continue;
+            const TailTile tt = rk->ctx.tail_backend()->tile();
+            const int64_t k = std::max<int64_t>(geo_.top_k, 1);
+            if (geo_.min_max_tok > tt.max_rows || geo_.min_max_tok * k > tt.max_slots) {
+                RAD_ERR("rank %d: gpu tail tile (%d rows, %d slots) cannot fit minimum step "
+                        "quantum (%lld tokens x top_k=%lld)", rk->index, tt.max_rows, tt.max_slots,
+                        (long long)geo_.min_max_tok, (long long)k);
+                return RAD_E_UNSUPPORTED;
+            }
+        }
     }
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
      * (--busy-prefill-chunk) stays at or above it; below it every routed layer reads its pooled

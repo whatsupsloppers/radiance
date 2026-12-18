@@ -112,6 +112,8 @@ Mover::~Mover() {
      * (detach_compute); a mover still attached here drains it now without destroying it. */
     move_segs_.clear();
     move_recs_.clear();
+    if (peer_stream_) (void)rad_stream_sync(peer_stream_);
+    if (peer_h2d_stream_) (void)rad_stream_sync(peer_h2d_stream_);
     if (mover_) {
         int rc = dma_wait_on_stream();
         if (const int sr = sync_transfers(); rc >= 0) rc = sr;
@@ -120,12 +122,29 @@ Mover::~Mover() {
                   rad_dev_last_error());
         if (!mover_shared_) rad_stream_destroy(mover_);
     }
+    if (peer_stream_) rad_stream_destroy(peer_stream_);
+    if (peer_h2d_stream_) rad_stream_destroy(peer_h2d_stream_);
+    for (int i = 0; i < kPeerBounce; ++i) {
+        if (peer_ev_[i]) rad_event_destroy(peer_ev_[i]);
+        if (peer_done_ev_[i]) rad_event_destroy(peer_done_ev_[i]);
+    }
+    if (peer_bounce_) rad_dev_free(peer_bounce_, RAD_MEM_HOST_PINNED);
     if (stage_read_) rad_event_destroy(stage_read_);
     for (Move& m : moves_) if (m.ev) rad_event_destroy(m.ev);
     for (RadEvent e : lead_) if (e) rad_event_destroy(e);
     for (RadEvent e : win_ev_) if (e) rad_event_destroy(e);
     if (gate_) rad_event_destroy(gate_);
     if (wb_) rad_event_destroy(wb_);
+    /* Peer VRAM slabs are always owned by Mover (allocated directly on peer_device_). */
+    for (ClassPools& c : pools_) {
+        if (c.peer_base) {
+            if (peer_device_ >= 0) (void)rad_dev_set(peer_device_);
+            rad_dev_free(c.peer_base, RAD_MEM_DEVICE);
+            c.peer_base = nullptr;
+            c.peer_bytes = 0;
+        }
+    }
+    if (device_ >= 0) (void)rad_dev_set(device_);
     /* Only what this object allocated; a Pool reservation belongs to the Pool. */
     if (owns_memory_) {
         for (ClassPools& c : pools_) {
@@ -160,6 +179,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     prog_ = &prog;
     plan_ = &plan;
     cfg_ = cfg;
+    peer_device_ = cfg.peer_device;
     budget_ = budget;
     stats_ = MoverCounters{};
     if (!budget_)
@@ -175,7 +195,8 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     pools_.resize(plan.classes.size());
 
     /* ---- how many slots each class needs, counted before anything is allocated ------------- */
-    std::vector<int64_t> n_slab(plan.classes.size(), 0), n_pool(plan.classes.size(), 0);
+    std::vector<int64_t> n_slab(plan.classes.size(), 0), n_pool(plan.classes.size(), 0),
+        n_peer(plan.classes.size(), 0);
     int64_t static_need = 0, pageable_need = 0;
     for (size_t u = 0; u < plan.units.size(); ++u) {
         const MoveUnit& mu = plan.units[u];
@@ -188,12 +209,6 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         if (mu.tier == Tier::VRAM && mu.slab_slot >= 0) {
             n_slab[(size_t)mu.slab_class] = std::max(n_slab[(size_t)mu.slab_class],
                                                      (int64_t)mu.slab_slot + 1);
-            /* Copyless-resident model (--copyless-residents): only a FUNDED copy claims a pool
-             * slot (MoveUnit::copy, set by the planner); an unfunded resident keeps full
-             * residency without a slot, and seed_host_copies / the classic demote path key on
-             * this same predicate. Classic model (off): only non-resident (HostPinned) units
-             * get a pool slot below. The planner sets the flags and the mover counts slots from
-             * them, so the two cannot drift into a weights-pool overrun. */
             if (cfg_.copyless_residents && mu.copy) {
                 us.pool_slot = n_pool[(size_t)mu.slab_class]++;
                 pool_layer_[(size_t)mu.slab_class].push_back(mu.layer);
@@ -201,6 +216,8 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         } else if (mu.tier == Tier::VRAM) {
             us.static_off = align_up(static_need, RAD_ALIGN_UNIT);
             static_need = us.static_off + mu.bytes;
+        } else if (mu.tier == Tier::PeerVRAM) {
+            us.peer_slot = n_peer[(size_t)mu.slab_class]++;
         } else if (mu.tier == Tier::HostPinned) {
             us.pool_slot = n_pool[(size_t)mu.slab_class]++;
             pool_layer_[(size_t)mu.slab_class].push_back(mu.layer);
@@ -327,6 +344,22 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             }
         }
         for (int64_t g = n_pool[c]; g < pool_slots; ++g) cp.pool.add_free(g);
+        /* Peer VRAM slab on peer_device_ (standard pageable VMem under Engine::owner()). */
+        cp.peer.init(n_peer[c], sc.stride);
+        if (n_peer[c] > 0) {
+            const int64_t pbytes = n_peer[c] * sc.stride + RAD_ALIGN_UNIT;
+            const int saved_dev = dev_current();
+            if (peer_device_ >= 0) RAD_TRY(rad_dev_set(peer_device_));
+            cp.peer_base = rad_dev_alloc(pbytes, RAD_MEM_DEVICE);
+            if (peer_device_ >= 0 && saved_dev >= 0) (void)rad_dev_set(saved_dev);
+            if (!cp.peer_base) {
+                RAD_ERR("mover: no peer VRAM on card %d for '%s': %lld slots of %s",
+                        peer_device_, sc.name.c_str(), (long long)n_peer[c],
+                        humanb(sc.stride).c_str());
+                return RAD_E_NOMEM;
+            }
+            cp.peer_bytes = pbytes;
+        }
         /* The pool free list starts empty: every pooled unit occupies its slot. The engine primes
          * off the shadow slots and then alternates, a promotion freeing the pool slot a demotion
          * needs.
@@ -549,6 +582,8 @@ void* Mover::unit_base(int32_t unit) const {
         return cp.slot_ptr(us.slab_slot);
     if (us.tier == Tier::VRAM && us.static_off >= 0 && static_vram_)
         return (char*)static_vram_ + us.static_off;
+    if (us.tier == Tier::PeerVRAM && us.peer_slot >= 0 && cp.peer_base)
+        return (char*)cp.peer_base + us.peer_slot * cp.stride;
     if (us.tier == Tier::HostPinned && us.pool_slot >= 0 && cp.pool_dev)
         return (char*)cp.pool_dev + us.pool_slot * cp.stride;
     if (us.tier == Tier::HostPageable && us.static_off >= 0 && pageable_)
@@ -1547,9 +1582,10 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
         if (us.klass < 0) return false;
         ClassPools& cp = pools_[(size_t)us.klass];
 
-        /* A unit that kept its host copy is dropped, not demoted: its pool slot still holds its
-         * bytes, so there is nothing to copy and no second pool slot to take. */
-        if (!promote && us.pool_slot >= 0 && us.slab_slot >= 0) return drop(unit, heat) >= 0;
+        /* A unit that kept its host or peer copy is dropped, not demoted: its backing slot still
+         * holds its bytes, so there is nothing to copy and no second pool slot to take. */
+        if (!promote && (us.pool_slot >= 0 || us.peer_slot >= 0) && us.slab_slot >= 0)
+            return drop(unit, heat) >= 0;
 
         /* A hot-cache unit has no pool slot to demote into and needs none:
          * the container holds its bytes, so the eviction is bookkeeping — free the slot,
@@ -1659,7 +1695,9 @@ int Mover::lend_from(int lender, const std::vector<LoanStrip>& strips) {
     std::vector<int64_t> want(nc, 0), got(nc, 0);
     for (size_t u = 0; u < unit_.size(); ++u) {
         const UnitState& us = unit_[u];
-        if (us.klass < 0 || us.tier != Tier::HostPinned || us.pool_slot < 0) continue;
+        const bool off_backed = (us.tier == Tier::HostPinned && us.pool_slot >= 0) ||
+                                (us.tier == Tier::PeerVRAM && us.peer_slot >= 0);
+        if (us.klass < 0 || !off_backed) continue;
         if (!plan_->units[u].movable) continue;
         ++want[(size_t)us.klass];
     }
@@ -1748,7 +1786,9 @@ int64_t Mover::lendable_bytes() const {
     std::vector<int64_t> n(pools_.size(), 0);
     for (size_t u = 0; u < unit_.size(); ++u) {
         const UnitState& us = unit_[u];
-        if (us.klass < 0 || us.tier != Tier::HostPinned || us.pool_slot < 0) continue;
+        const bool off_backed = (us.tier == Tier::HostPinned && us.pool_slot >= 0) ||
+                                (us.tier == Tier::PeerVRAM && us.peer_slot >= 0);
+        if (us.klass < 0 || !off_backed) continue;
         if (!plan_->units[u].movable) continue;
         ++n[(size_t)us.klass];
     }
@@ -1847,16 +1887,17 @@ int Mover::drop(int32_t unit, HeatEngine* heat) {
     m.state = Move::State::Published;       /* nothing to copy: the host copy never went away */
     m.kind = Move::Kind::Drop;
     m.unit = unit;
+    const Tier back_tier = us.peer_slot >= 0 ? Tier::PeerVRAM : Tier::HostPinned;
     m.slab_slot = us.slab_slot;
     m.pool_slot = -1;
     us.slab_slot = -1;
-    us.tier = Tier::HostPinned;
-    us.site = Site::DeviceZeroCopy;
+    us.tier = back_tier;
+    us.site = back_tier == Tier::PeerVRAM ? Site::Device : Site::DeviceZeroCopy;
     republish(unit);                        /* the pointer stops naming the slot before the barrier */
     ++stats_.demotions;
     ++stats_.dropped;
     if (heat) {
-        heat->set_tier(unit, Tier::HostPinned);
+        heat->set_tier(unit, back_tier);
         heat->set_busy(unit, true);
     }
     return RAD_OK;
@@ -1981,28 +2022,93 @@ bool Mover::migrate(int32_t unit, HeatEngine* heat) {
     return true;
 }
 
+void Mover::seal_peer_weights(bool has_file) const {
+    for (const ClassPools& cp : pools_) {
+        if (!cp.peer_base) continue;
+        dev_page_seal(cp.peer_base);
+        if (has_file) dev_page_refilled(cp.peer_base);
+    }
+}
+
+int Mover::ensure_peer_pipeline() {
+    if (peer_pipe_ready_) return RAD_OK;
+    int64_t widest = 0;
+    for (const ClassPools& cp : pools_)
+        if (cp.peer_base && cp.stride > widest) widest = cp.stride;
+    if (widest <= 0) return RAD_E_STATE;
+    peer_bounce_stride_ = align_up(widest, RAD_ALIGN_UNIT);
+    const int saved = dev_current();
+    auto cleanup = [&]() {
+        if (peer_stream_) { (void)rad_stream_destroy(peer_stream_); peer_stream_ = nullptr; }
+        if (peer_h2d_stream_) { (void)rad_stream_destroy(peer_h2d_stream_); peer_h2d_stream_ = nullptr; }
+        for (int i = 0; i < kPeerBounce; ++i) {
+            if (peer_ev_[i]) { (void)rad_event_destroy(peer_ev_[i]); peer_ev_[i] = nullptr; }
+            if (peer_done_ev_[i]) { (void)rad_event_destroy(peer_done_ev_[i]); peer_done_ev_[i] = nullptr; }
+            peer_done_armed_[i] = false;
+        }
+        if (peer_bounce_) { rad_dev_free(peer_bounce_, RAD_MEM_HOST_PINNED); peer_bounce_ = nullptr; }
+        if (saved >= 0) (void)rad_dev_set(saved);
+    };
+    peer_bounce_ = (char*)rad_dev_alloc(peer_bounce_stride_ * kPeerBounce, RAD_MEM_HOST_PINNED);
+    if (!peer_bounce_) { cleanup(); return RAD_E_NOMEM; }
+    int rc = RAD_OK;
+    if (peer_device_ >= 0 && (rc = rad_dev_set(peer_device_)) < 0) { cleanup(); return rc; }
+    if ((rc = rad_stream_create(&peer_stream_, 0)) < 0) { cleanup(); return rc; }
+    for (int i = 0; i < kPeerBounce; ++i)
+        if ((rc = rad_event_create_as(&peer_ev_[i], RAD_EVENT_ACQUIRE_SYSTEM)) < 0) { cleanup(); return rc; }
+    if (device_ >= 0 && (rc = rad_dev_set(device_)) < 0) { cleanup(); return rc; }
+    else if (device_ < 0 && saved >= 0 && (rc = rad_dev_set(saved)) < 0) { cleanup(); return rc; }
+    if ((rc = rad_stream_create(&peer_h2d_stream_, 0)) < 0) { cleanup(); return rc; }
+    for (int i = 0; i < kPeerBounce; ++i)
+        if ((rc = rad_event_create_as(&peer_done_ev_[i], RAD_EVENT_ACQUIRE_SYSTEM)) < 0) { cleanup(); return rc; }
+    if (saved >= 0) (void)rad_dev_set(saved);
+    peer_pipe_ready_ = true;
+    return RAD_OK;
+}
+
+int Mover::queue_peer_promote(void* dst, const void* peer_src, int64_t bytes, int rec) {
+    RAD_TRY(ensure_peer_pipeline());
+    const int b = peer_bounce_next_++ % kPeerBounce;
+    char* mid = peer_bounce_ + (int64_t)b * peer_bounce_stride_;
+    if (peer_done_armed_[b]) RAD_TRY(rad_event_wait(peer_stream_, peer_done_ev_[b]));
+    RAD_TRY(rad_memcpy_async(mid, peer_src, bytes, peer_stream_));
+    RAD_TRY(rad_event_record(peer_ev_[b], peer_stream_));
+    RAD_TRY(rad_event_wait(peer_h2d_stream_, gate_));
+    RAD_TRY(rad_event_wait(peer_h2d_stream_, peer_ev_[b]));
+    note_write(dst, bytes);
+    RAD_TRY(rad_memcpy_async(dst, mid, bytes, peer_h2d_stream_));
+    RAD_TRY(rad_event_record(peer_done_ev_[b], peer_h2d_stream_));
+    peer_done_armed_[b] = true;
+    RAD_TRY(rad_event_record(moves_[(size_t)rec].ev, peer_h2d_stream_));
+    return RAD_OK;
+}
+
 int Mover::promote_to(int32_t unit, int64_t slot) {
     UnitState& us = unit_[(size_t)unit];
     ClassPools& cp = pools_[(size_t)us.klass];
     const int rec = free_move_record();
     if (rec < 0) { ++stats_.no_record; return RAD_E_FULL; }
     RAD_TRY(record_gate());
-    if (us.pool_slot < 0) return RAD_E_STATE;
-    const void* src = (const char*)cp.pool_base + us.pool_slot * cp.stride;
     Move& m = moves_[(size_t)rec];
-    RAD_TRY(rad_event_wait(mover_, gate_));
-    queue_move_copy(cp.slot_ptr(slot), src, us.bytes, rec);
+    const bool from_peer = (us.pool_slot < 0 && us.peer_slot >= 0 && cp.peer_base != nullptr);
+    if (from_peer) {
+        const void* src = (const char*)cp.peer_base + us.peer_slot * cp.stride;
+        RAD_TRY(queue_peer_promote(cp.slot_ptr(slot), src, us.bytes, rec));
+    } else {
+        if (us.pool_slot < 0) return RAD_E_STATE;
+        const void* src = (const char*)cp.pool_base + us.pool_slot * cp.stride;
+        RAD_TRY(rad_event_wait(mover_, gate_));
+        queue_move_copy(cp.slot_ptr(slot), src, us.bytes, rec);
+    }
     m.kind = Move::Kind::Promote;
     m.slab_slot = slot;
     /* Copyless-resident model (--copyless-residents): a funded copy (MoveUnit::copy, seeded at
-     * load) and a unit's own placement copy (a unit that came from the pool tier: the slot is
-     * already its budgeted one, keeping it costs nothing) are kept for life, so the later
-     * demotion is a copyless drop -- m.pool_slot = -1 means "keep it" (quarantine and retire only
-     * free/clear when it is >= 0), exactly as the lent-slot case. An UNFUNDED resident recalled
-     * over its host copy is released like the classic model: it stays unfunded, and its next
-     * demotion is a classic D2H. */
-    const bool keep_copy = cfg_.copyless_residents && (plan_->units[(size_t)unit].copy ||
-                                                       plan_->units[(size_t)unit].tier != Tier::VRAM);
+     * load) and a unit's own placement copy (a unit that came from the pool or peer tier: the slot
+     * is already its budgeted one, keeping it costs nothing) are kept for life, so the later
+     * demotion is a copyless drop -- m.pool_slot = -1 means "keep it". */
+    const bool keep_copy = from_peer ||
+                           (cfg_.copyless_residents && (plan_->units[(size_t)unit].copy ||
+                                                        plan_->units[(size_t)unit].tier != Tier::VRAM));
     m.pool_slot = (keep_copy || cp.is_flex(slot)) ? -1 : us.pool_slot;
     m.state = Move::State::Copying;
     m.unit = unit;
@@ -2017,7 +2123,9 @@ int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
     std::vector<Cand> cand;
     for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
         const UnitState& us = unit_[(size_t)u];
-        if (us.klass != (int32_t)klass || us.tier != Tier::HostPinned || us.pool_slot < 0) continue;
+        const bool off_backed = (us.tier == Tier::HostPinned && us.pool_slot >= 0) ||
+                                (us.tier == Tier::PeerVRAM && us.peer_slot >= 0);
+        if (us.klass != (int32_t)klass || !off_backed) continue;
         if (!plan_->units[(size_t)u].movable) continue;
         if (heat && heat->busy(u)) continue;
         cand.push_back(Cand{ heat ? heat->heat(u) : 0.0f, plan_->units[(size_t)u].layer, u });
@@ -2091,9 +2199,9 @@ int Mover::balance(HeatEngine* heat) {
                     left = true;
                     continue;
                 }
-                /* A donor has no host copy to drop to: it moves into a free budgeted slot, or
-                 * else back across the link, and stays past the loan until the copy lands. */
-                if (us.pool_slot < 0) {
+                /* A donor has no host or peer copy to drop to: it moves into a free budgeted slot,
+                 * or else back across the link, and stays past the loan until the copy lands. */
+                if (us.pool_slot < 0 && us.peer_slot < 0) {
                     if (migrate(u, heat)) {
                         drained = true;
                     } else {
@@ -2146,7 +2254,8 @@ int Mover::balance(HeatEngine* heat) {
             for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
                 const UnitState& us = unit_[(size_t)u];
                 if (us.klass != (int32_t)c || us.slab_slot < 0 || !cp.is_flex(us.slab_slot)) continue;
-                if (us.tier != Tier::VRAM || us.site != Site::Device || us.pool_slot < 0) continue;
+                if (us.tier != Tier::VRAM || us.site != Site::Device ||
+                    (us.pool_slot < 0 && us.peer_slot < 0)) continue;
                 if ((heat && heat->busy(u)) || unit_in_flight(u)) continue;
                 drop_cand_.push_back({ heat ? heat->heat(u) : 0.0f, u });
             }
@@ -2252,7 +2361,7 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
         if (us.klass < 0 || us.slab_slot < 0) continue;
         ClassPools& cp = pools_[(size_t)us.klass];
         if (!recalled(cp, us.slab_slot)) continue;
-        if (us.pool_slot < 0) {
+        if (us.pool_slot < 0 && us.peer_slot < 0) {
             const int64_t from = us.slab_slot;
             int64_t to = cp.slab.take();
             if (to >= cp.n_fixed) {
@@ -2296,15 +2405,16 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
             moved.push_back(u);
             continue;
         }
+        const Tier back_tier = us.peer_slot >= 0 ? Tier::PeerVRAM : Tier::HostPinned;
         freed.push_back({ (size_t)us.klass, us.slab_slot });
         us.slab_slot = -1;
-        us.tier = Tier::HostPinned;
-        us.site = Site::DeviceZeroCopy;
+        us.tier = back_tier;
+        us.site = back_tier == Tier::PeerVRAM ? Site::Device : Site::DeviceZeroCopy;
         republish(u);
         ++stats_.demotions;
         ++stats_.dropped;
         if (heat) {
-            heat->set_tier(u, Tier::HostPinned);
+            heat->set_tier(u, back_tier);
             heat->set_busy(u, false);
         }
     }
@@ -2373,6 +2483,9 @@ int Mover::drop_slab(HeatEngine* heat, std::vector<std::pair<const void*, int64_
         if (us.pool_slot >= 0) {
             us.tier = Tier::HostPinned;
             us.site = Site::DeviceZeroCopy;
+        } else if (us.peer_slot >= 0) {
+            us.tier = Tier::PeerVRAM;
+            us.site = Site::Device;
         } else if (us.hot || ((size_t)u < file_ok_.size() && file_ok_[(size_t)u])) {
             /* The container is its copy, and the file stager reads it back when routing needs it
              * (a hot-cache unit, or one the stager covers). Native budgeted units are not yet
@@ -2623,6 +2736,8 @@ int Mover::wait_stage(RadStream s) {
 }
 
 int Mover::sync_transfers() {
+    if (peer_stream_) RAD_TRY(rad_stream_sync(peer_stream_));
+    if (peer_h2d_stream_) RAD_TRY(rad_stream_sync(peer_h2d_stream_));
     if (!mover_) return RAD_OK;
     RAD_TRY(wait_stage(mover_));
     return rad_stream_sync(mover_);

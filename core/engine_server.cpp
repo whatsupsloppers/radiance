@@ -70,15 +70,18 @@ int Engine::run_server() {
      * runtime (properties, device switch, free-memory query, peer walk) and also opens the counter
      * dev_vram_used reads. */
     std::vector<server::CardStat> card_facts;
-    for (const auto& r : ranks_) {
+    auto add_card_fact = [&](int dev) {
+        for (const auto& f : card_facts) if (f.index == dev) return;
         RadDeviceProps pr{};
-        if (rad_dev_props(r->device, &pr) < 0) continue;
+        if (rad_dev_props(dev, &pr) < 0) return;
         server::CardStat c;
-        c.index      = r->device;
+        c.index      = dev;
         c.name       = pr.name;
         c.vram_total = pr.vram_bytes;
         card_facts.push_back(std::move(c));
-    }
+    };
+    for (const auto& r : ranks_) add_card_fact(r->device);
+    for (int td : tail_devices()) add_card_fact(td);
     server::LiveView::Source snap = [this, &sched_bridge, card_facts](server::LiveSnapshot& s) {
         server::snapshot_from(sched_bridge.metrics(), &s);
         s.model = meta_.name && *meta_.name ? meta_.name : "radiance";
@@ -136,7 +139,8 @@ int Engine::run_server() {
                     s.experts.total_bytes += mu.bytes;
                     if (mu.movable) s.experts.movable++;
                     s.experts.layer_units[(size_t)mu.layer]++;
-                    if (t == Tier::VRAM) s.experts.layer_resident[(size_t)mu.layer]++;
+                    if (t == Tier::VRAM || t == Tier::PeerVRAM)
+                        s.experts.layer_resident[(size_t)mu.layer]++;
                 }
                 s.experts.promotions   = (int64_t)ms.promotions;
                 s.experts.demotions    = (int64_t)ms.demotions;

@@ -196,6 +196,8 @@ public:
     /* The engine's owner id for the device layer (engine_owner): every thread it starts files its
      * allocations under it. */
     int  owner() const { return owner_; }
+    /* Distinct off-rank GPU tail devices (--gpu-tail) held by this engine, empty when off. */
+    std::vector<int> tail_devices() const;
 
     /* ---- flex (docs/MULTIMODEL.md §6). What the cache and the expert slab hold on each card
      * beyond the claim, and giving it back: the step loop recalls the slab's loan first, then
@@ -493,6 +495,7 @@ private:
      * to the destructor (rad_engine_claim); -1 while none is held. */
     int slot_base_ = -1;
     bool cards_claimed_ = false;    /* rad_dev_cards_claim, balanced during teardown */
+    std::vector<int> claimed_cards_; /* exact card set passed to rad_dev_cards_claim */
 
     /* RadModelMeta holds bare char*, so the strings behind its key/value table must outlive
      * every declare. */
@@ -805,6 +808,7 @@ private:
     void                          issue_planned_copy(TierPump& P);
     int                           release_deferred_quietly();
     std::vector<int>              rank_devices() const;   /* each rank's card, in rank order */
+    std::vector<int>              all_devices() const;    /* rank_devices() + distinct tail_devices() */
     server::Server*               srv_ = nullptr;   /* run_server's, guarded by srv_mu_ */
     mutable std::mutex            srv_mu_;
     std::condition_variable       srv_cv_;

@@ -8,6 +8,7 @@
 #include "gpu_family.h"
 #include "hf_model.h"
 #include "rad_internal.h"
+#include "runtime/tail.h"
 #include "server/front.h"
 #include "server/history.h"
 #include "server/metrics.h"
@@ -463,8 +464,10 @@ private:
         std::atomic<int>                   cancel{ 0 };
         std::thread                        worker;
         uint64_t                           seq = 0;
-        /* Under mu_ (HTTP threads read them). */
-        std::vector<int> cards, last_cards;
+        /* Under mu_ (HTTP threads read them). `cards` holds the rank cards; `tail_cards` holds
+         * any distinct off-rank GPU tail cards armed by the engine so fleet VRAM accounting,
+         * eviction, and card-idle checks see every card the model occupies. */
+        std::vector<int> cards, tail_cards, last_cards;
         int64_t     charge = 0;          /* largest fixed charge, for load and scalar reports */
         std::map<int, int64_t> card_charge; /* fixed charge by card */
         int64_t     claim = 0;           /* its grant, or the guess before one */
@@ -513,6 +516,14 @@ private:
         int64_t charge_on(int card) const {
             const auto it = card_charge.find(card);
             return it == card_charge.end() ? charge : it->second;
+        }
+
+        std::vector<int> all_cards() const {
+            if (tail_cards.empty()) return cards;
+            std::vector<int> out = cards;
+            for (int c : tail_cards)
+                if (std::find(out.begin(), out.end(), c) == out.end()) out.push_back(c);
+            return out;
         }
 
         int64_t most_on() const {
@@ -985,17 +996,20 @@ std::vector<Resident> Fleet::residents(const Model* except) {
         const server::Front::Activity& a = act[i];
         Resident r;
         r.id = i;
-        r.cards = m.cards;
+        r.cards = m.all_cards();
         /* A parked model gives only what of it is still pageable on each card: the rest is small
          * allocations that leave only with the whole model (make_room's last resort). */
         const std::map<int, int64_t> mapped =
             m.parked ? dev_page_mapped_bytes(m.engine->owner()) : std::map<int, int64_t>{};
-        for (int c : m.cards) {
+        for (int c : r.cards) {
             const auto it = mapped.find(c);
-            /* Weights read in place are not on the card, and not owed to it. */
-            const int64_t away = m.in_place ? dev_page_live_bytes(m.engine->owner(), c) : 0;
+            const bool is_rank = std::find(m.cards.begin(), m.cards.end(), c) != m.cards.end();
+            /* Weights read in place are not on the card, and not owed to it. Flex KV growth belongs
+             * to rank cards only, not peer GPU tail cards. */
+            const int64_t away = is_rank && m.in_place ? dev_page_live_bytes(m.engine->owner(), c) : 0;
+            const int64_t flex = is_rank ? m.engine->flex_bytes() : 0;
             r.charges.push_back(m.parked ? (it == mapped.end() ? 0 : it->second)
-                                         : m.charge_on(c) + m.engine->flex_bytes() - away);
+                                         : m.charge_on(c) + flex - away);
         }
         r.charge = r.charges.empty() ? 0 : r.charges[0];
         r.parked = m.parked;
@@ -1107,7 +1121,15 @@ bool Fleet::exclusive_partner_yields(const Model& m, std::string* who) {
 
 bool Fleet::choose_cards(Model& m, const Config& cfg, std::vector<int>* out, std::string* why) {
     const int tp = std::max(cfg.tp, 1);
-    const std::vector<int>& may = cards_of(m);
+    std::vector<int> may = cards_of(m);
+    /* Exclude configured GPU tail card(s) from automatic rank placement so a model with
+     * --gpu-tail and no explicit cards: pin never lands a rank on its own tail card. */
+    if (m.entry.cards.empty() && !cfg.gpu_tail.empty()) {
+        for (int i = 0; i < tp; ++i) {
+            const int td = tail_device_of(cfg.gpu_tail, i);
+            if (td >= 0) may.erase(std::remove(may.begin(), may.end(), td), may.end());
+        }
+    }
     if (tp > (int)may.size()) {
         *why = "tp " + std::to_string(tp) + " needs " + std::to_string(tp) + " cards; " +
                std::to_string(may.size()) + " are available";
@@ -1339,7 +1361,8 @@ bool Fleet::card_quiet(int c, const Model* but) {
         if (o.get() == but) continue;
         if (o->starting.load()) return false;
         const bool near = o->cards.empty() ||
-                          std::find(o->cards.begin(), o->cards.end(), c) != o->cards.end();
+                          std::find(o->cards.begin(), o->cards.end(), c) != o->cards.end() ||
+                          std::find(o->tail_cards.begin(), o->tail_cards.end(), c) != o->tail_cards.end();
         if (const int op = o->op.load(); op != kIdle && (op_may_place(op) || near)) return false;
         if (o->engine && !o->parked && near) return false;
     }
@@ -1354,7 +1377,8 @@ bool Fleet::card_empty(int c, const Model* but) const {
         if (o.get() == but) continue;
         if (o->starting.load()) return false;
         const bool near = o->cards.empty() ||
-                          std::find(o->cards.begin(), o->cards.end(), c) != o->cards.end();
+                          std::find(o->cards.begin(), o->cards.end(), c) != o->cards.end() ||
+                          std::find(o->tail_cards.begin(), o->tail_cards.end(), c) != o->tail_cards.end();
         if (const int op = o->op.load(); op != kIdle && (op_may_place(op) || near)) return false;
         if (o->engine && near) return false;
     }
@@ -1570,7 +1594,7 @@ int Fleet::make_room(Model& m, const std::map<int, int64_t>& need, std::string* 
              * a granule short; all of it when an exclusive group or together-group eviction sends it away. */
             std::map<int, int64_t> want;
             if (!must && !partner_evicted)
-                for (int c : victim.cards)
+                for (int c : victim.all_cards())
                     if (sh.count(c)) want[c] = sh[c] + 256 * kMiB;
             int expect = kIdle;
             if (!victim.op.compare_exchange_strong(expect, kEvict)) continue;
@@ -1812,8 +1836,9 @@ int Fleet::park(Model& m, const std::map<int, int64_t>& want, const std::string&
      * well. A park of under a quarter of it goes ahead regardless, since so small a part is
      * mostly unmapped against copies it has already. */
     const double trip = m.trip_s + (double)to_disk / kDiskWrite;
+    const std::vector<int> all = m.all_cards();
     int64_t whole = 0;
-    for (int c : m.cards) whole += m.charge_on(c);
+    for (int c : all) whole += m.charge_on(c);
     if (trip > 1.2 * m.load_s && m.load_s > 0 && (want.empty() || asked * 4 >= whole)) {
         RAD_INFO("model %s: its return would take %.1f s (its last page-in and what this park "
                  "writes), its load %.1f s; it unloads", m.entry.name.c_str(), trip, m.load_s);
@@ -1821,7 +1846,7 @@ int Fleet::park(Model& m, const std::map<int, int64_t>& want, const std::string&
     }
     const auto t0 = std::chrono::steady_clock::now();
     std::map<int, int64_t> before;
-    for (int c : m.cards) before[c] = free_on(c);
+    for (int c : all) before[c] = free_on(c);
     PageOut req;
     req.want = want;
     req.host_budget = host_room();
@@ -1869,7 +1894,7 @@ int Fleet::park(Model& m, const std::map<int, int64_t>& want, const std::string&
     /* Its queues go with it: a parked model holds none, and the card is empty of work, which is
      * the one moment a queue may be destroyed without risk. Four are left for its restore's own
      * streams (two a rank, a third where it runs a second lane). */
-    (void)trim_quiet_queues(m, m.cards, queue_keep_, "parked");
+    (void)trim_quiet_queues(m, all, queue_keep_, "parked");
     if (got.host > 0) start_spill(m);
     return short_of ? 0 : 1;
 }
@@ -1886,14 +1911,15 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
     }
     const auto t0 = std::chrono::steady_clock::now();
     RAD_INFO("model %s: unloading: %s", m.entry.name.c_str(), why.c_str());
+    const std::vector<int> was_on = m.all_cards();
     std::map<int, int64_t> before;
-    for (int c : m.cards) before[c] = free_on(c);
+    for (int c : was_on) before[c] = free_on(c);
     /* What the engine holds on each card is at most its charge less what a park took off, and
      * at most what it has backed: a cache that grows (flex) holds less than its claim, and waiting
      * for the claim to come back ran out the two seconds wait_pages allows on every such unload. */
     std::map<int, int64_t> expect;
     const int owner = m.engine->owner();
-    for (int c : m.cards) {
+    for (int c : was_on) {
         const auto it = m.out.find(c);
         const int64_t out = m.parked && it != m.out.end() ? it->second : 0;
         expect[c] = std::min(std::max<int64_t>(m.charge_on(c) - out, 0), dev_owner_bytes(owner, c));
@@ -1916,7 +1942,6 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
     front_.detach(m.entry.name, 0);
     front_.set_parked(m.entry.name, false);
     wait_pages(before, expect);
-    const std::vector<int> was_on = m.cards;
     bool any_engine = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1924,6 +1949,7 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
         m.parked = false;
         m.out.clear();
         m.cards.clear();
+        m.tail_cards.clear();
         ++m.unloads;
         for (const auto& o : models_)
             if (o->engine) { any_engine = true; break; }
@@ -2591,6 +2617,7 @@ void Fleet::fail(Model& m, const std::string& why, const char* code) {
             std::lock_guard<std::mutex> lk(mu_);
             m.resident = false;
             m.cards.clear();
+            m.tail_cards.clear();
         }
         RAD_INFO("warm-up: %s stays cold: %s", m.entry.name.c_str(), why.c_str());
         front_.abandon(m.entry.name);
@@ -2603,6 +2630,7 @@ void Fleet::fail(Model& m, const std::string& why, const char* code) {
         ++m.failures;
         m.resident = false;
         m.cards.clear();
+        m.tail_cards.clear();
     }
     RAD_ERR("model %s: not loaded: %s", m.entry.name.c_str(), why.c_str());
     front_.fail(m.entry.name, why, code, 15000);
@@ -2653,6 +2681,7 @@ void Fleet::stay_cold(Model& m) {
         std::lock_guard<std::mutex> lk(mu_);
         m.resident = false;
         m.cards.clear();
+        m.tail_cards.clear();
     }
     front_.abandon(m.entry.name);
 }
@@ -2919,7 +2948,7 @@ void Fleet::restore_op(Model& m) {
         ++m.restores;
         m.seq = ++seq_;
     }
-    trim_spares(m.cards);
+    trim_spares(m.all_cards());
     room.unlock();
     RAD_INFO("model %s: back on card(s) %s in %.2f s (%s moved back; room %.2f s, page-in %.2f s)%s",
              m.entry.name.c_str(), cards_str(m.cards).c_str(), took, humanb(back).c_str(), room_s,
@@ -3085,6 +3114,22 @@ void Fleet::load_op(Model& m) {
                 guess = std::min(guess, smallest / 10 * 9);
             std::map<int, int64_t> need;
             for (int c : chosen) need[c] = guess;
+            std::vector<int> all_cards = chosen;
+            if (!cfg.gpu_tail.empty()) {
+                for (int ri = 0; ri < (int)chosen.size(); ++ri) {
+                    const int tc = tail_device_of(cfg.gpu_tail, ri);
+                    if (tc < 0) continue;
+                    if (need.find(tc) == need.end()) {
+                        int64_t tguess = guess;
+                        if (const int64_t tcap = smallest_card({ tc }); tcap != INT64_MAX)
+                            tguess = std::min(tguess, tcap / 10 * 9);
+                        if (cfg.gpu_tail_memory_mib > 0)
+                            tguess = std::min(tguess, cfg.gpu_tail_memory_mib * ((int64_t)1 << 20));
+                        need[tc] = tguess;
+                        all_cards.push_back(tc);
+                    }
+                }
+            }
             std::string w;
             room.unlock();
             /* Its guess is reserved as soon as the room is found, so a load starting beside it
@@ -3122,9 +3167,12 @@ void Fleet::load_op(Model& m) {
             }
             /* No room found: reserved all the same, since it starts anyway. */
             reserve(guess);
+            trim_spares(all_cards);
+            reopen_queues(all_cards);
+        } else {
+            trim_spares(chosen);
+            reopen_queues(chosen);
         }
-        trim_spares(chosen);
-        reopen_queues(chosen);
     }
     cfg.devices = chosen;
     cfg.report_once = m.loads > 0;
@@ -3144,6 +3192,12 @@ void Fleet::load_op(Model& m) {
     const Raised starting(m.starting);
     std::map<int, int64_t> start_free;
     for (int c : chosen) start_free[c] = free_on(c);
+    if (!cfg.gpu_tail.empty()) {
+        for (int i = 0; i < cfg.tp; ++i) {
+            const int td = tail_device_of(cfg.gpu_tail, i);
+            if (td >= 0 && !start_free.count(td)) start_free[td] = free_on(td);
+        }
+    }
     auto watch = std::make_unique<StallWatch>("startup", 120000);
     m.room_retry.store(false);
     m.no_room.clear();
@@ -3162,8 +3216,11 @@ void Fleet::load_op(Model& m) {
                            !m.warm.load() && m.no_room.empty() && !stop;
         if (!retry && !m.warm.load() && !stop) e->print_startup_report(s);
         drop_reservation();
+        std::vector<int> used = chosen;
+        for (int td : e->tail_devices())
+            if (std::find(used.begin(), used.end(), td) == used.end()) used.push_back(td);
         std::map<int, int64_t> held;
-        for (int c : chosen) held[c] = dev_owner_bytes(e->owner(), c);
+        for (int c : used) held[c] = dev_owner_bytes(e->owner(), c);
         bool any_engine = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -3177,7 +3234,7 @@ void Fleet::load_op(Model& m) {
         {
             std::lock_guard<std::recursive_mutex> room(room_mu_);
             std::vector<int> empty_cards;
-            for (int c : chosen)
+            for (int c : used)
                 if (card_empty(c, &m)) empty_cards.push_back(c);
             if (!empty_cards.empty()) {
                 trim_spares(empty_cards);
@@ -3209,9 +3266,16 @@ void Fleet::load_op(Model& m) {
             card_charge.emplace(c, held);
             charge = std::max(charge, held);
         }
+        std::vector<int> tail_cards;
+        for (int c : e->tail_devices()) {
+            if (std::find(chosen.begin(), chosen.end(), c) != chosen.end()) continue;
+            card_charge.emplace(c, dev_owner_bytes(e->owner(), c));
+            tail_cards.push_back(c);
+        }
         {
             std::lock_guard<std::mutex> lk(mu_);
             m.cards = chosen;
+            m.tail_cards = std::move(tail_cards);
             m.charge = charge;
             m.card_charge = std::move(card_charge);
         }
@@ -3259,10 +3323,17 @@ void Fleet::load_op(Model& m) {
         card_charge.emplace(c, held);
         charge = std::max(charge, held);
     }
+    std::vector<int> tail_cards;
+    for (int c : raw->tail_devices()) {
+        if (std::find(chosen.begin(), chosen.end(), c) != chosen.end()) continue;
+        card_charge.emplace(c, dev_owner_bytes(raw->owner(), c));
+        tail_cards.push_back(c);
+    }
     const double took = secs_since(t0);
     {
         std::lock_guard<std::mutex> lk(mu_);
         m.cards = chosen;
+        m.tail_cards = std::move(tail_cards);
         m.last_cards = chosen;
         m.charge = charge;
         m.card_charge = std::move(card_charge);
@@ -3865,6 +3936,7 @@ std::string Fleet::describe(const std::string& name) {
         j["tp"] = m.entry.cfg.tp;
         if (m.resident || m.parked) {
             j["cards"] = m.cards;
+            if (!m.tail_cards.empty()) j["tail_cards"] = m.tail_cards;
             const int64_t out = m.most_out();
             j["vram_bytes_per_card"] = m.most_on();
             if (m.parked) j["parked_bytes_per_card"] = out;
@@ -3897,6 +3969,18 @@ std::string Fleet::describe(const std::string& name) {
                         n = m.charge_on(c) + m.engine->flex_bytes() - (m.in_place ? live : 0);
                     }
                     by[std::to_string(c)] = std::max<int64_t>(n, 0);
+                }
+                for (int c : m.tail_cards) {
+                    const std::string k = std::to_string(c);
+                    if (by.contains(k)) continue;
+                    int64_t n = 0;
+                    if (m.parked) {
+                        const auto it = m.out.find(c);
+                        n = m.charge_on(c) - (it == m.out.end() ? 0 : it->second);
+                    } else {
+                        n = m.charge_on(c);
+                    }
+                    if (n > 0) by[k] = n;
                 }
                 if (m.resident) {
                     j["host_read_bytes"] = live_total;

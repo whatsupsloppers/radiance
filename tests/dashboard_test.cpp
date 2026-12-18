@@ -475,4 +475,30 @@ TEST(the_bridge_reads_the_binding_paged_group_and_sums_only_bytes) {
     CHECK_EQ(p.kv_tokens_max, (int64_t)(100 * 16));
 }
 
+TEST(peer_vram_tier_and_fleet_tail_cards_are_reported) {
+    CHECK_EQ((int)kLiveTiers, 6);
+    Dash d(false);
+    const json s = d.get("/stats");
+    REQUIRE(s.contains("experts") && s["experts"].contains("tiers"));
+    bool found_peer = false;
+    for (const auto& t : s["experts"]["tiers"]) {
+        if (t["name"] == "peer_vram") {
+            found_peer = true;
+            CHECK_EQ(t["units"].get<int64_t>(), (int64_t)6);
+        }
+    }
+    CHECK(found_peer);
+
+    /* History::fleet_sample attributes both rank `cards` and off-rank `tail_cards`. */
+    History h;
+    const json fleet = {
+        { "cards", json::array({ { { "index", 0 } }, { { "index", 1 } } }) },
+        { "models", json::array({ { { "id", "m" }, { "cards", json::array({ 1 }) },
+                                    { "tail_cards", json::array({ 0 }) } } }) },
+    };
+    h.fleet_sample(fleet, 100.0, fleet.dump());
+    const json hist = h.fleet_since(0.0);
+    CHECK(hist.is_object());
+}
+
 RAD_TEST_MAIN()

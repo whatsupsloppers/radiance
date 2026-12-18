@@ -155,6 +155,7 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
     g.span = (g.checkpoint_interval > 0 && !g.window_ckpt && cfg.prefill_span > 1)
            ? cfg.prefill_span : 1;
     g.shared_tok = prefill_shared_tok(cfg);
+    g.top_k = prog.meta.n_expert_used;
 
     /* One full quantum must fit in one step; otherwise no chunk ends on a boundary and
      * checkpoints land wherever a step ends (§7.3). */
