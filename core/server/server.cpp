@@ -3045,6 +3045,7 @@ HttpResponse Server::handle_lora_admin(const HttpRequest& req, bool load) {
 HttpResponse Server::handle_metrics(const HttpRequest&) {
     if (deps_.sched) metrics_.sample(deps_.sched->metrics());
     if (deps_.handoff.stats) metrics_.sample_handoff(deps_.handoff.stats());
+    if (deps_.gpu_tail_stats) metrics_.sample_gpu_tail(deps_.gpu_tail_stats());
     metrics_.set_queue_depth(in_flight_.load(std::memory_order_relaxed));
     HttpResponse r;
     r.status = 200;

@@ -148,6 +148,8 @@ struct Deps {
         std::function<HandoffCounters()> stats;
     };
     Handoff handoff;
+    /* GPU tail counters for /metrics, wired only when at least one rank armed a GPU tail. */
+    std::function<GpuTailCounters()> gpu_tail_stats;
 };
 
 struct ServerOptions {

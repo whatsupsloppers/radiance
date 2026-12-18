@@ -1006,6 +1006,9 @@ int  rad_event_sync(RadEvent e) {
     return dev()->event_sync(e);
 }
 void rad_dev_host_wrote(void)                     { dev()->host_wrote(); }
+void rad_dev_stream_batch(RadStream s, int on) {
+    if (auto* fn = dev()->stream_batch) fn(s, on);
+}
 
 /* The VRAM the runtime keeps as queue scratch on `p`'s card once kernels with a private segment
  * (spill, or a local array: step_advance's) have been dispatched: the runtime hands a queue
@@ -1189,6 +1192,15 @@ void* rad_dev_map_file(int fd, int64_t foff, int64_t bytes) {
 }
 void rad_dev_free_uncached(void* p) {
     if (const auto f = dev()->free_uncached) f(p);
+}
+void* rad_dev_alloc_peer(int64_t bytes) {
+    if (bytes <= 0) return nullptr;
+    void* p = dev()->alloc(bytes, RAD_MEM_DEVICE);
+    if (p) {
+        rad::ledger_add(p, bytes, RAD_MEM_DEVICE, rad::engine_owner(), t_device);
+        rad::g_ledger[RAD_MEM_DEVICE].count.fetch_add(1, std::memory_order_relaxed);
+    }
+    return p;
 }
 int rad_stream_gate(RadStream s, void** gate) {
     if (gate) *gate = nullptr;

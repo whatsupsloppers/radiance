@@ -258,6 +258,25 @@ History::Row History::model_row(const json& s, const json* prev, double dt) {
             put(row, "expOut", std::max(0.0, (num0(*ex, "demotions") - num0(*xp, "demotions")) / dt));
         }
     }
+    {
+        const json* gt = member(s, "gpu_tail");
+        const json* gp = member(p, "gpu_tail");
+        if (gt && gp) {
+            const double act = std::max(0.0, num0(*gt, "act_bytes") - num0(*gp, "act_bytes"));
+            put(row, "gtAct", act / dt);
+            const double passes = num0(*gt, "passes") - num0(*gp, "passes");
+            if (passes > 0) {
+                const double busy_ns = std::max(0.0, num0(*gt, "busy_ns") - num0(*gp, "busy_ns"));
+                const double wait_ns = std::max(0.0, num0(*gt, "wait_ns") - num0(*gp, "wait_ns"));
+                const double bytes   = std::max(0.0, num0(*gt, "bytes_read") - num0(*gp, "bytes_read"));
+                const double rows    = std::max(0.0, num0(*gt, "rows") - num0(*gp, "rows"));
+                put(row, "gtPass", (busy_ns / passes) / 1e6);
+                put(row, "gtWait", (wait_ns / passes) / 1e6);
+                put(row, "gtRows", rows / passes);
+                if (busy_ns > 0) put(row, "gtBw", bytes / (busy_ns * 1e-9));
+            }
+        }
+    }
     return row;
 }
 

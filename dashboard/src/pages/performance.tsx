@@ -5,7 +5,7 @@ import { Bars, Empty, Panel, PartBar, PartLegend, type Part } from "@/components
 import { Chart, Legend, type Line, type Overlay } from "@/components/chart"
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import type { Experts, Stats } from "@/lib/api"
+import type { Experts, GpuTail, Stats } from "@/lib/api"
 import { splitModel } from "@/lib/api"
 import { DASH, bytesParts, fBytes, fDur, fNum, fPct, fRate, fSig, fin } from "@/lib/format"
 import type { Scope, Series } from "@/lib/store"
@@ -157,7 +157,7 @@ const HW_TILES: HwTile[] = [
   { id: "fan", title: "Fan", description: "Share of full speed", keys: [["fan", "fan"]], fmt: (v) => v.toFixed(0) + "%", max: 100 },
 ]
 
-const TRAFFIC: Line[] = [["lkAr", "between accelerators"], ["lkUp", "host to accelerator"], ["lkDn", "accelerator to host"], ["lkSsd", "drive"], ["lkStream", "streaming"]].map(([key, label], i) => ({ key, label, color: i + 1 }))
+const TRAFFIC: Line[] = [["lkAr", "between accelerators"], ["lkUp", "host to accelerator"], ["lkDn", "accelerator to host"], ["lkSsd", "drive"], ["lkStream", "streaming"], ["gtAct", "gpu tail"]].map(([key, label], i) => ({ key, label, color: i + 1 }))
 
 export function Performance({ scope, kind, slots, noun, model, cards }: { scope: Scope<Stats>; kind: Kind; slots?: number; noun: string; model: string; cards?: number[] }) {
   const range = useRange()
@@ -259,6 +259,7 @@ export function Performance({ scope, kind, slots, noun, model, cards }: { scope:
         </div>
       )}
       {ex && <ExpertsPanel ex={ex} h={h} version={scope.version} range={range} />}
+      {s?.gpu_tail && <GpuTailPanel gt={s.gpu_tail} h={h} version={scope.version} range={range} />}
       {kind === "chat" && <DropsSection s={s} h={h} version={scope.version} range={range} />}
     </div>
   )
@@ -361,7 +362,7 @@ function HardwarePanels({ data, version, cards, range }: { data: Series; version
   )
 }
 
-const TIER: Record<string, string> = { active: "var(--series-1)", resident: "var(--series-1)", staged: "var(--series-4)", warm: "var(--series-3)", host: "var(--series-5)", ram: "var(--series-5)" }
+const TIER: Record<string, string> = { active: "var(--series-1)", resident: "var(--series-1)", vram: "var(--series-1)", peer_vram: "var(--series-3)", staged: "var(--series-4)", warm: "var(--series-3)", host: "var(--series-5)", ram: "var(--series-5)", pinned: "var(--series-5)" }
 function ExpertsPanel({ ex, h, version, range }: { ex: Experts; h: Series; version: number; range: number }) {
   const parts: Part[] = (ex.tiers ?? []).filter((t) => t.units > 0).map((t) => ({ key: t.name, label: t.name, value: t.bytes || t.units, color: TIER[t.name.toLowerCase()] ?? "var(--idle)", text: `${fNum(t.units)} units · ${fBytes(t.bytes)}` }))
   // With every unit in VRAM nothing is routed from elsewhere and nothing moves: the placement alone is shown.
@@ -387,6 +388,23 @@ function ExpertsPanel({ ex, h, version, range }: { ex: Experts; h: Series; versi
           <Chart data={h} version={version} lines={[{ key: "expIn", label: "onto the accelerator", color: 1 }, { key: "expOut", label: "off the accelerator", color: 2 }]} range={range} fmt={(v) => fTps(v) + "/s"} stack height={150} />
         </div>
       </Panel>}
+    </div>
+  )
+}
+
+function GpuTailPanel({ gt, h, version, range }: { gt: GpuTail; h: Series; version: number; range: number }) {
+  const hw = `Card ${gt.dev} (${gt.arch}) · ${fNum(gt.experts)} experts · ${fBytes(gt.slab_bytes)}`
+  return (
+    <div className="grid gap-4 lg:grid-cols-2">
+      <Panel title="GPU tail throughput" description={hw}>
+        <Chart data={h} version={version} lines={[{ key: "gtBw", label: "expert reads", color: 1 }]} range={range} fmt={fRate} bytes height={170} joinGap={JOIN_ALL} />
+      </Panel>
+      <Panel title="GPU tail pass time" description={gt.failed > 0 ? `Mean pass and wait latency · ${fNum(gt.failed)} failed` : "Mean pass and wait latency per layer-pass"}>
+        <div className="flex flex-col gap-2">
+          <Legend lines={[{ key: "gtPass", label: "pass", color: 1 }, { key: "gtWait", label: "waiting", color: 2 }]} />
+          <Chart data={h} version={version} lines={[{ key: "gtPass", label: "pass", color: 1 }, { key: "gtWait", label: "waiting", color: 2 }]} range={range} fmt={fMs} height={150} joinGap={JOIN_ALL} />
+        </div>
+      </Panel>
     </div>
   )
 }

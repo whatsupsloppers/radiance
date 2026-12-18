@@ -674,6 +674,8 @@ struct Stream {
     std::atomic<int> drain_refs{0};           /* live a_cards_claim() drains holding this Stream* */
     char*           bounce = nullptr;         /* pinned, for pageable copies */
     std::mutex      bounce_mu;
+    int             cork = 0;                 /* rad_dev_stream_batch nesting depth */
+    uint32_t        cork_unrung = 0;          /* packets written while corked */
     /* Chained launches (RadKernelChainFn): the completion counter every block of a chained kernel
      * adds 1 to (in the slot after the argument ring), the blocks of chained kernels issued so
      * far, and whether the last packet on the queue was a chained kernel. */
@@ -1266,10 +1268,21 @@ inline void full_nap() {
     nanosleep(&ts, nullptr);
 }
 
+inline void host_writes_out(Stream* s);
+
+inline void flush_cork(Stream* s) {
+    if (!s->cork_unrung) return;
+    host_writes_out(s);
+    hsa_queue_store_write_index_screlease(s->q, s->wr);
+    hsa_signal_store_relaxed(s->q->doorbell_signal, (hsa_signal_value_t)(s->wr - 1));
+    s->cork_unrung = 0;
+}
+
 inline int reserve(Stream* s, uint64_t* out) {
     const uint64_t idx = s->wr;
     const uint64_t size = s->mask + 1;
     if (idx + kReserveMargin - s->rd > size) {
+        flush_cork(s);
         Stall st("a full queue", s->owner.load(std::memory_order_acquire));
         for (;;) {
             s->rd = hsa_queue_load_read_index_scacquire(s->q);
@@ -1327,6 +1340,14 @@ inline void host_writes_out(Stream* s) {
 
 inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup) {
     s->wr = idx + 1;
+    if (s->cork > 0) {
+        __atomic_store_n(reinterpret_cast<uint32_t*>(
+                             static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) +
+                             (idx & s->mask)),
+                         (uint32_t)header | ((uint32_t)setup << 16), __ATOMIC_RELEASE);
+        ++s->cork_unrung;
+        return;
+    }
     host_writes_out(s);                 /* the argument slot, in VRAM before the header */
     __atomic_store_n(reinterpret_cast<uint32_t*>(
                          static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) +
@@ -1577,6 +1598,7 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
         s->epoch = G().dev[(size_t)s->ord].host_epoch.load(std::memory_order_acquire);
     }
     publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0);
+    if (done.handle) flush_cork(s);
     s->unlock();
     return RAD_OK;
 }
@@ -1658,6 +1680,7 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
             header(HSA_PACKET_TYPE_KERNEL_DISPATCH,
                    bare && !keep && !asked ? HSA_FENCE_SCOPE_NONE : acq, rel, keep),
             setup);
+    if (has_ride) flush_cork(s);
     s->chain_frontier = s->chain_issued;
     s->frontier_open = !keep;
     if (chain) s->chain_issued += blocks_of(p);
@@ -1736,6 +1759,7 @@ struct PlayRun {
             end();
             s = r.s;
             s->lock();
+            flush_cork(s);
             sync_profiler(s);
             foreign = moved(s);
         }
@@ -2411,6 +2435,18 @@ int a_stream_trim(int ord, int keep) {
      * idle KFD SDMA queues so the kernel driver can runtime-suspend the GPU. */
     if (keep <= 0 && !any_live && left == 0) dma_trim(ord);
     return (int)go.size();
+}
+
+void a_stream_batch(RadStream rs, int on) {
+    Stream* s = ours(rs);
+    if (!s) return;
+    s->lock();
+    if (on) {
+        ++s->cork;
+    } else if (s->cork > 0) {
+        if (--s->cork == 0) flush_cork(s);
+    }
+    s->unlock();
 }
 
 int a_stream_sync(RadStream rs) {
@@ -5941,6 +5977,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.event_query = a_event_query;
         g_aql.event_sync = a_event_sync;
         g_aql.host_wrote = a_host_wrote;
+        g_aql.stream_batch = a_stream_batch;
         g_aql.event_elapsed_ms = a_event_elapsed_ms;
         g_aql.memcpy_async = a_memcpy_async;
         g_aql.memcpy_2d_async = a_memcpy_2d_async;

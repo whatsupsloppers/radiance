@@ -52,6 +52,14 @@ struct HandoffCounters {
     int64_t p2p_ring_cap_slots = 0, p2p_ring_free_slots = 0;
 };
 
+/* Off-rank GPU tail telemetry, aggregated across armed ranks. Omitted when GPU tail is off. */
+struct GpuTailCounters {
+    bool    on = false;
+    int64_t experts = 0, slab_bytes = 0;
+    int64_t passes = 0, expert_runs = 0, rows = 0, pads = 0, empty = 0, failed = 0;
+    int64_t bytes_read = 0, act_bytes = 0, busy_ns = 0, wait_ns = 0;
+};
+
 /* ------------------------------------------------------------------ primitives */
 
 class Counter {
@@ -133,6 +141,7 @@ public:
     /* Disaggregated prefill's counters, pulled from the engine at scrape time; never called on a
      * model that takes no part, whose exposition then has none of the series. */
     void sample_handoff(const HandoffCounters& h);
+    void sample_gpu_tail(const GpuTailCounters& g);
 
     /* Prometheus text exposition format, version 0.0.4. */
     std::string render() const;
@@ -170,6 +179,7 @@ private:
      * difference). Concurrent scrapes would both add the same difference, so they are serialised. */
     mutable std::mutex sample_mu_;
     HandoffCounters handoff_;
+    GpuTailCounters gpu_tail_;
 
     Counter c_prompt_tokens_, c_generation_tokens_, c_preemptions_, c_preempt_forced_;
     /* Engine steps. With speculation a step emits 1 + the accepted drafts, so tokens/s does not

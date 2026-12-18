@@ -143,6 +143,11 @@ void Metrics::sample_handoff(const HandoffCounters& h) {
     handoff_ = h;
 }
 
+void Metrics::sample_gpu_tail(const GpuTailCounters& g) {
+    std::lock_guard<std::mutex> lk(sample_mu_);
+    gpu_tail_ = g;
+}
+
 void Metrics::sample(const SchedMetrics& m) {
     std::lock_guard<std::mutex> lk(sample_mu_);
     g_running_.set((double)m.running);
@@ -740,6 +745,46 @@ std::string Metrics::render() const {
                   "Prompt tokens the attention cache held and admission computed again, because "
                   "the hit resumed at a snapshot below it or reused nothing.", L,
                   c_cut_tokens_.get());
+    }
+    {
+        GpuTailCounters gt;
+        {
+            std::lock_guard<std::mutex> lk(sample_mu_);
+            gt = gpu_tail_;
+        }
+        if (gt.on) {
+            w.gauge("radiance:gpu_tail_slab_bytes",
+                    "VRAM allocated to Tier::PeerVRAM experts across armed ranks.", L,
+                    (double)gt.slab_bytes);
+            w.gauge("radiance:gpu_tail_experts",
+                    "Routed experts placed on Tier::PeerVRAM across armed ranks.", L,
+                    (double)gt.experts);
+            w.counter("radiance:gpu_tail_passes_total",
+                      "Routed layer-passes served by the GPU tail.", L, (double)gt.passes);
+            w.counter("radiance:gpu_tail_expert_runs_total",
+                      "Active routed expert runs computed by the GPU tail.", L,
+                      (double)gt.expert_runs);
+            w.counter("radiance:gpu_tail_rows_total",
+                      "Routed token-expert rows computed by the GPU tail.", L, (double)gt.rows);
+            w.counter("radiance:gpu_tail_pad_rows_total",
+                      "Zero-padded alignment rows included in GPU tail launches.", L,
+                      (double)gt.pads);
+            w.counter("radiance:gpu_tail_empty_passes_total",
+                      "GPU tail mailboxes that carried zero active rows.", L, (double)gt.empty);
+            w.counter("radiance:gpu_tail_failed_passes_total",
+                      "GPU tail mailboxes that failed.", L, (double)gt.failed);
+            w.counter("radiance:gpu_tail_bytes_read_total",
+                      "Expert weight bytes read from tail GPU VRAM.", L, (double)gt.bytes_read);
+            w.counter("radiance:gpu_tail_activation_bytes_total",
+                      "Activation bytes transferred to and from the tail GPU.", L,
+                      (double)gt.act_bytes);
+            w.counter("radiance:gpu_tail_busy_seconds_total",
+                      "Cumulative GPU tail worker pass wall time in seconds.", L,
+                      (double)gt.busy_ns * 1e-9);
+            w.counter("radiance:gpu_tail_wait_seconds_total",
+                      "Cumulative time the GPU tail worker spent waiting between mailboxes.", L,
+                      (double)gt.wait_ns * 1e-9);
+        }
     }
     w.gauge("radiance:draft_acceptance_ratio",
             "Fraction of speculative draft tokens accepted.", L, g_draft_accept_.get());

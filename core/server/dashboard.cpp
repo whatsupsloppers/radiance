@@ -813,6 +813,24 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             }
             o["link"] = std::move(l);
         }
+        if (s.gpu_tail.present) {
+            o["gpu_tail"] = {
+                { "dev",         s.gpu_tail.dev },
+                { "arch",        s.gpu_tail.arch },
+                { "experts",     s.gpu_tail.experts },
+                { "slab_bytes",  (double)s.gpu_tail.slab_bytes },
+                { "passes",      s.gpu_tail.passes },
+                { "expert_runs", s.gpu_tail.expert_runs },
+                { "rows",        s.gpu_tail.rows },
+                { "pads",        s.gpu_tail.pads },
+                { "empty",       s.gpu_tail.empty },
+                { "failed",      s.gpu_tail.failed },
+                { "bytes_read",  (double)s.gpu_tail.bytes_read },
+                { "act_bytes",   (double)s.gpu_tail.act_bytes },
+                { "busy_ns",     (double)s.gpu_tail.busy_ns },
+                { "wait_ns",     (double)s.gpu_tail.wait_ns },
+            };
+        }
         if (s.passes.present) {
             json p;
             p["played"]         = s.passes.played;

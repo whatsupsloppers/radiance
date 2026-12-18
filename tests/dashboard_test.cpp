@@ -122,6 +122,11 @@ void populated(LiveSnapshot& s) {
     s.link.ssd_reads = 4; s.link.ssd_bytes = 400; s.link.stream_bytes = 700;
     s.link.prefetched = 2; s.link.prefetch_bytes = 300; s.link.staged_bytes = 200;
     s.link.kv_streaming = true; s.link.kv_stream_active = true; s.link.kv_stream_bytes = 600;
+    s.gpu_tail.present = true; s.gpu_tail.dev = 0; s.gpu_tail.arch = "gfx1201";
+    s.gpu_tail.experts = 64; s.gpu_tail.slab_bytes = 1LL << 30;
+    s.gpu_tail.passes = 20; s.gpu_tail.expert_runs = 120; s.gpu_tail.rows = 80;
+    s.gpu_tail.bytes_read = 5000000; s.gpu_tail.act_bytes = 3000;
+    s.gpu_tail.busy_ns = 30000000; s.gpu_tail.wait_ns = 6000000;
     s.passes.present = true;
     s.passes.played = 10; s.passes.recorded = 2;
 }
@@ -374,6 +379,7 @@ TEST(every_field_the_page_reads_is_one_the_routes_emit) {
         { "requests", &stats["requests"][0] },
         { "draft_positions", &stats["draft_positions"][0] },
         { "experts", &stats["experts"] },
+        { "gpu_tail", &stats["gpu_tail"] },
         { "tiers", &stats["experts"]["tiers"][0] },
         { "sessions", &sessions },
         { "session", &sessions["sessions"][0] },
@@ -499,6 +505,31 @@ TEST(peer_vram_tier_and_fleet_tail_cards_are_reported) {
     h.fleet_sample(fleet, 100.0, fleet.dump());
     const json hist = h.fleet_since(0.0);
     CHECK(hist.is_object());
+
+    /* GPU tail counters in /stats, History::model_row, and Prometheus /metrics. */
+    json s0 = { { "gpu_tail", { { "passes", 10 }, { "act_bytes", 1000.0 },
+                                { "bytes_read", 1000000.0 }, { "busy_ns", 10000000.0 },
+                                { "wait_ns", 2000000.0 }, { "rows", 40 } } } };
+    json s1 = { { "gpu_tail", { { "passes", 20 }, { "act_bytes", 3000.0 },
+                                { "bytes_read", 5000000.0 }, { "busy_ns", 30000000.0 },
+                                { "wait_ns", 6000000.0 }, { "rows", 100 } } } };
+    const History::Row row = History::model_row(s1, &s0, 2.0);
+    std::map<std::string, double> cols(row.begin(), row.end());
+    CHECK_NEAR(cols.at("gtAct"), 1000.0, 1e-6);
+    CHECK_NEAR(cols.at("gtPass"), 2.0, 1e-6);
+    CHECK_NEAR(cols.at("gtWait"), 0.4, 1e-6);
+    CHECK_NEAR(cols.at("gtRows"), 6.0, 1e-6);
+    CHECK_NEAR(cols.at("gtBw"), 2e8, 1e-3);
+
+    Metrics m("m", 4096);
+    GpuTailCounters gtc;
+    gtc.on = true; gtc.experts = 64; gtc.slab_bytes = 1LL << 30;
+    gtc.passes = 100; gtc.bytes_read = 1LL << 32; gtc.busy_ns = 500000000;
+    m.sample_gpu_tail(gtc);
+    const std::string prom = m.render();
+    CHECK(prom.find("radiance:gpu_tail_slab_bytes") != std::string::npos);
+    CHECK(prom.find("radiance:gpu_tail_passes_total") != std::string::npos);
+    CHECK(prom.find("radiance:gpu_tail_bytes_read_total") != std::string::npos);
 }
 
 RAD_TEST_MAIN()

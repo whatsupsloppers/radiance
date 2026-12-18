@@ -375,6 +375,8 @@ private:
     void**    map_pool_dev_  = nullptr;  /* rank-GPU view of map_pool_host_ */
     void**    init_ptrs_host_ = nullptr; /* pinned host-mapped Pass-1 pointer mirror */
     void**    init_ptrs_dev_  = nullptr;
+    uint16_t* p2p_plane_ = nullptr;      /* rank-VRAM P2P output plane (null when P2P off) */
+    uint32_t* p2p_gdone_ = nullptr;      /* rank-VRAM P2P gdone word (null when P2P off) */
 
     /* Pinned host-mapped shared structures (visible to host, rank GPU, tail GPU). */
     gt::Mailbox*   box_host_ = nullptr;
@@ -717,6 +719,24 @@ bool GpuTail::open() {
     stage_host_ = static_cast<uint8_t*>(h);
     stage_dev_  = static_cast<uint8_t*>(d);
 
+    /* Optional P2P direct D2H: allocate cached non-pageable plane + gdone on rank card so tail
+     * GPU writes reduced outputs directly into rank VRAM (RADIANCE_GPU_TAIL_P2P=0 disables). */
+    const char* p2p_env = getenv("RADIANCE_GPU_TAIL_P2P");
+    const bool want_p2p = !check_ && (!p2p_env || atoi(p2p_env) != 0);
+    if (want_p2p && rad_dev_peer_access(tail_dev_, rank_dev_) == 1 &&
+        rad_dev_enable_peer(tail_dev_, rank_dev_) >= 0) {
+        if (rad_dev_set(rank_dev_) >= 0) {
+            uint16_t* pp = static_cast<uint16_t*>(rad_dev_alloc_peer(plane_bytes));
+            uint32_t* pg = static_cast<uint32_t*>(rad_dev_alloc_peer(64));
+            if (pp && pg && rad_memset_async(pg, 0, 64, cfg_.rank_stream) >= 0) {
+                p2p_plane_ = pp;
+                p2p_gdone_ = pg;
+            } else {
+                if (pp) rad_dev_free(pp, RAD_MEM_DEVICE);
+                if (pg) rad_dev_free(pg, RAD_MEM_DEVICE);
+            }
+        }
+    }
     if (rad_stream_sync(cfg_.rank_stream) < 0) return fail_open("sync rank_stream");
 
     /* Watchdog: 5 seconds in rank-GPU wall-clock ticks (100 MHz nominal on AMD RDNA). */
@@ -763,9 +783,10 @@ bool GpuTail::open() {
     stop_.store(0, std::memory_order_release);
     worker_ = std::thread([this] { worker_loop(); });
 
-    RAD_INFO("rank %d: gpu tail armed on card %d (%s): %d layer(s), %lld peer experts (%s)%s",
-             rank_, tail_dev_, tail_arch_.c_str(), n_bound_layers, (long long)peer_experts_,
-             humanb(peer_slab_bytes_).c_str(),
+    RAD_INFO("rank %d: gpu tail armed on card %d (%s): %d layer(s), %lld peer experts (%s), "
+             "D2H %s%s", rank_, tail_dev_, tail_arch_.c_str(), n_bound_layers,
+             (long long)peer_experts_, humanb(peer_slab_bytes_).c_str(),
+             p2p_plane_ ? "P2P direct" : "pinned host",
              check_ ? " [RADIANCE_GPU_TAIL_CHECK=1]" : "");
     return true;
 }
@@ -788,6 +809,11 @@ bool GpuTail::ensure_scratch(int64_t sb) {
 void GpuTail::signal_gdone_host(uint32_t seq) {
     if (!gdone_host_) return;
     __atomic_store_n(gdone_host_, seq, __ATOMIC_RELEASE);
+    if (p2p_gdone_ && tail_stream_) {
+        gt_sfence();
+        rad_dev_host_wrote();
+        (void)rad_memcpy_async(p2p_gdone_, gdone_dev_, sizeof(uint32_t), tail_stream_);
+    }
 }
 
 int GpuTail::launch_inst(const GtKernelInst& k, RadTensor* t, int n_t) {
@@ -955,8 +981,10 @@ int GpuTail::merge(Ctx& ctx, rad_buf edn, int64_t n_embd) {
     if (closed_) return RAD_OK;
     uint16_t* dst = static_cast<uint16_t*>(ctx.tail_buf_ptr(edn));
     if (!dst) return RAD_E_INVAL;
-    if (rad_gt_merge_launch(ctl_, gdone_dev_, plane_dev_, dst, (int)n_embd, hst_dev_,
-                            watchdog_limit_, (void*)ctx.tail_cur_stream()) < 0)
+    const uint32_t* gd = p2p_gdone_ ? p2p_gdone_ : gdone_dev_;
+    const uint16_t* pl = p2p_plane_ ? p2p_plane_ : plane_dev_;
+    if (rad_gt_merge_launch(ctl_, gd, pl, dst, (int)n_embd, hst_dev_, watchdog_limit_,
+                            (void*)ctx.tail_cur_stream()) < 0)
         return RAD_E_DEVICE;
     return RAD_OK;
 }
@@ -967,8 +995,10 @@ int GpuTail::merge_add(Ctx& ctx, rad_buf y, int64_t n_embd, int64_t r0, int64_t 
     uint16_t* base = static_cast<uint16_t*>(ctx.tail_buf_ptr(y));
     if (!base) return RAD_E_INVAL;
     uint16_t* dst = base + r0 * n_embd;
-    if (rad_gt_merge_add_launch(ctl_, gdone_dev_, meta_dev_, plane_dev_, dst, (int)n_embd,
-                                hst_dev_, watchdog_limit_, (void*)ctx.tail_cur_stream()) < 0)
+    const uint32_t* gd = p2p_gdone_ ? p2p_gdone_ : gdone_dev_;
+    const uint16_t* pl = p2p_plane_ ? p2p_plane_ : plane_dev_;
+    if (rad_gt_merge_add_launch(ctl_, gd, meta_dev_, pl, dst, (int)n_embd, hst_dev_,
+                                watchdog_limit_, (void*)ctx.tail_cur_stream()) < 0)
         return RAD_E_DEVICE;
     return RAD_OK;
 }
@@ -1200,6 +1230,19 @@ int GpuTail::run_pass() {
     const GtKernelInst* dn_k = pick_inst(bk->dn_bands, bk->dn_inst, T);
     if (!gu_k || !dn_k) return RAD_E_STATE;
 
+    /* Cork AQL doorbell across gate_up + down + gather_pub so all kernels ring once after H2D. */
+    struct BatchGuard {
+        RadStream s;
+        bool on;
+        BatchGuard(RadStream st, bool active) : s(st), on(active) {
+            if (on) rad_dev_stream_batch(s, 1);
+        }
+        void flush() {
+            if (on) { rad_dev_stream_batch(s, 0); on = false; }
+        }
+        ~BatchGuard() { flush(); }
+    } batch(tail_stream_, !check_);
+
     void* const actq    = (void*)(uintptr_t)(dev_base + (uint64_t)pk.codes);
     void* const acts    = (void*)(uintptr_t)(dev_base + (uint64_t)pk.scales);
     void* const off_dev = (void*)(uintptr_t)(dev_base + (uint64_t)pk.offs);
@@ -1260,20 +1303,23 @@ int GpuTail::run_pass() {
 
     /* 3. Publish results to rank card: on-tail bf16 partial gather or bulk link copy + gdone. */
     uint32_t* pub_gdone = check_ ? nullptr : gdone_dev_;
+    uint32_t* pub_peer  = check_ ? nullptr : p2p_gdone_;
+    uint16_t* dst_plane = p2p_plane_ ? p2p_plane_ : plane_dev_;
     if (gmode > 0) {
         const int32_t*  tok_off_dev  = (const int32_t*)(uintptr_t)(dev_base + (uint64_t)pk.tok_off);
         const uint16_t* tok_ridx_dev = (const uint16_t*)(uintptr_t)(dev_base + (uint64_t)pk.tok_ridx);
         const float*    tok_w_dev    = (const float*)(uintptr_t)(dev_base + (uint64_t)pk.tok_w);
-        if (rad_gt_gather_pub(plane_dev_, (const uint16_t*)(uintptr_t)d_yout_, tok_off_dev,
+        if (rad_gt_gather_pub(dst_plane, (const uint16_t*)(uintptr_t)d_yout_, tok_off_dev,
                               tok_ridx_dev, tok_w_dev, (int)n_tok_g, n_embd, d_done_cnt_,
-                              pub_gdone, nullptr, seq, (void*)tail_stream_) < 0)
+                              pub_gdone, pub_peer, seq, (void*)tail_stream_) < 0)
             return RAD_E_DEVICE;
     } else {
         const uint64_t bytes = (uint64_t)ng * (uint64_t)n_embd * 2ull;
-        if (rad_gt_copy_pub(plane_dev_, (const void*)(uintptr_t)d_yout_, bytes, pub_gdone, nullptr,
+        if (rad_gt_copy_pub(dst_plane, (const void*)(uintptr_t)d_yout_, bytes, pub_gdone, pub_peer,
                             seq, (void*)tail_stream_) < 0)
             return RAD_E_DEVICE;
     }
+    batch.flush();
 
     /* Optional self-check (RADIANCE_GPU_TAIL_CHECK=1): verify finite outputs and compare on-tail
      * gather against host fp32 reference before releasing gdone. */
@@ -1432,6 +1478,8 @@ void GpuTail::close() {
     }
     if (rank_dev_ >= 0 && rad_dev_set(rank_dev_) >= 0) {
         if (ctl_) { rad_dev_free(ctl_, RAD_MEM_DEVICE); ctl_ = nullptr; }
+        if (p2p_plane_) { rad_dev_free(p2p_plane_, RAD_MEM_DEVICE); p2p_plane_ = nullptr; }
+        if (p2p_gdone_) { rad_dev_free(p2p_gdone_, RAD_MEM_DEVICE); p2p_gdone_ = nullptr; }
     }
     auto free_mapped = [](auto*& p) {
         if (p) { rad_dev_free((void*)p, RAD_MEM_HOST_MAPPED); p = nullptr; }

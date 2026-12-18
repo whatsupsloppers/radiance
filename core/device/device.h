@@ -43,6 +43,10 @@ extern "C" int rad_event_create_as(RadEvent* out, unsigned flags);
 /* The host has just written memory that a kernel issued after this call reads, with no host wait
  * in between (e.g. a host-site op's output read over the link by the next device op). */
 extern "C" void rad_dev_host_wrote(void);
+/* Batch submissions on `s`: while `on != 0`, dispatches write their packets and kargs without
+ * flushing HDP or ringing the doorbell; `on == 0` flushes once for the whole batch. No-op on
+ * backends without explicit doorbells. Calls nest. */
+extern "C" void rad_dev_stream_batch(RadStream s, int on);
 /* Chained launches: chainable rows run their chained forms (RadKernelChainFn), and the backend
  * lets a chained kernel (named r4dchain*) wait in its prologue instead of behind the barrier bit.
  * Only on the AQL backend, whose queues keep the completion counter, and only where the model's
@@ -208,6 +212,10 @@ extern "C" int64_t rad_xp_behind(int device);
 extern "C" int     rad_xp_after(int device, RadEvent ev);
 extern "C" void*   rad_dev_alloc_uncached(int64_t bytes);
 extern "C" void    rad_dev_free_uncached(void* p);
+/* Non-pageable device allocation (plain hipMalloc, bypassing VMem paging) so peer GPUs with
+ * rad_dev_enable_peer() can write to it at full PCIe write-combining speed. Freed via
+ * rad_dev_free(p, RAD_MEM_DEVICE). */
+extern "C" void*   rad_dev_alloc_peer(int64_t bytes);
 
 /* [foff, foff + bytes) of the open file `fd`, mapped MAP_SHARED and pinned for every card as a
  * RAD_MEM_HOST_MAPPED allocation is: one range at the same address on host and cards. For a table
@@ -476,6 +484,8 @@ struct DeviceBackend {
     /* ---- rad_event_dma_complete; null wherever event_dma is. Last, so a backend that fills this
      * table by position leaves it null. */
     int     (*event_dma_complete)(RadEvent e, RadStream s);
+    /* ---- rad_dev_stream_batch; null on backends without explicit doorbells. */
+    void    (*stream_batch)(RadStream s, int on);
 };
 
 
