@@ -99,6 +99,8 @@ namespace llama_dense_fp8 = llama_fp8;
 #include "../arch/ideogram46/ideogram46.cpp"
 /* FLUX.2 [klein]: Qwen3 taps + double/single-stream DiT + FLUX.2 32-ch VAE. */
 #include "../arch/flux2/flux2.cpp"
+/* MiniCPM5-MoE: dense prefix + sigmoid-routed MoE, gated attention without QK norm. */
+#include "../arch/minicpm5moe/minicpm5moe.cpp"
 
 /* ==================================================================== fixtures and helpers */
 namespace {
@@ -20909,5 +20911,264 @@ TEST(gdn_refuses_max_spec_above_15_at_declare) {
         ctx.max_spec = 16;
         const int rc = stderr_of_rc([&] { return qwen35_fp8::declare(&b, mk.meta(), &ctx); });
         CHECK_EQ(rc, RAD_E_UNSUPPORTED);
+    }
+}
+
+namespace {
+
+MetaKV minicpm5moe_test_meta() {
+    RadModelMeta base{};
+    base.arch_id         = "minicpm5moe";
+    base.name            = "test-minicpm5moe";
+    base.n_layers        = 2;
+    base.n_embd          = 256;
+    base.n_head          = 4;
+    base.n_head_kv       = 2;
+    base.head_dim        = 128;
+    base.n_ff            = 512;
+    base.n_vocab         = 512;
+    base.n_ctx_train     = 4096;
+    base.n_expert        = 4;
+    base.n_expert_used   = 2;
+    base.n_expert_shared = 1;
+    base.rms_eps         = 1e-6f;
+    base.rope_theta      = 5000000.0f;
+    MetaKV mk(base);
+    mk.set("model_type", "minicpm5_moe")
+      .set("first_k_dense_replace", "1")
+      .set("n_routed_experts", "4")
+      .set("num_experts_per_tok", "2")
+      .set("n_shared_experts", "1")
+      .set("moe_intermediate_size", "256")
+      .set("routed_scaling_factor", "3.66")
+      .set("norm_topk_prob", "true")
+      .set("n_group", "1")
+      .set("topk_group", "1")
+      .set("use_gated_attention", "true")
+      .set("attention_bias", "false");
+    return mk;
+}
+
+std::vector<std::pair<std::string, RadEncoding>> minicpm5moe_encs(
+        const RadEncoding& trunk, const RadEncoding& sh_dn, const RadEncoding& exp,
+        const RadEncoding& head, const RadEncoding* dspark_i8 = nullptr) {
+    std::vector<std::pair<std::string, RadEncoding>> m = {
+        { "blk.0.attn_qg.weight", trunk }, { "blk.0.attn_k.weight", trunk },
+        { "blk.0.attn_v.weight", trunk }, { "blk.0.attn_output.weight", sh_dn },
+        { "blk.1.attn_qg.weight", trunk }, { "blk.1.attn_k.weight", trunk },
+        { "blk.1.attn_v.weight", trunk }, { "blk.1.attn_output.weight", sh_dn },
+        { "blk.0.ffn_gate_up.weight", trunk }, { "blk.0.ffn_down.weight", trunk },
+        { "blk.1.ffn_gate_up_shexp.weight", trunk }, { "blk.1.ffn_down_shexp.weight", sh_dn },
+        { "blk.1.ffn_gate_up_exps", exp }, { "blk.1.ffn_down_exps", exp },
+        { "output.weight", head },
+    };
+    if (dspark_i8) {
+        RadEncoding dh = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+        rad_enc_add_plane(&dh, "zero", RAD_U8, 1, 128);
+        m.push_back({ "dspark.draft_head.weight", dh });
+        m.push_back({ "dspark.fc.weight", *dspark_i8 });
+        for (const char* w : {
+                 "dspark.blk.0.attn_q.weight", "dspark.blk.0.attn_k.weight",
+                 "dspark.blk.0.attn_v.weight", "dspark.blk.0.attn_output.weight",
+                 "dspark.blk.0.ffn_gate_up.weight", "dspark.blk.0.ffn_down.weight",
+                 "dspark.blk.1.attn_q.weight", "dspark.blk.1.attn_k.weight",
+                 "dspark.blk.1.attn_v.weight", "dspark.blk.1.attn_output.weight",
+                 "dspark.blk.1.ffn_gate_up.weight", "dspark.blk.1.ffn_down.weight" })
+            m.push_back({ w, *dspark_i8 });
+    }
+    return m;
+}
+
+}  // namespace
+
+TEST(minicpm5moe_declares_bf16_and_iq8r_graphs_and_lints) {
+    MetaKV mk = minicpm5moe_test_meta();
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_U8, 1, rad::arch::RAD_I8_GROUP_WIDE);
+    rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+    rad_enc_copy_str(iq8r.transform, "fwht128");
+    const RadEncoding exp_i8 = fwht_enc(RAD_I8, RAD_BF16, 128);
+    const RadEncoding head_i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+
+    for (int mode : { 0, 1, 2 }) {
+        const bool use_rot = mode > 0;
+        const RadEncoding trunk_enc = (mode == 2) ? exp_i8 : iq8r;
+        for (int world : { 1, 2 }) {
+            for (int rank = 0; rank < world; ++rank) {
+                RadBuilder b;
+                if (use_rot)
+                    b.encs = minicpm5moe_encs(trunk_enc, exp_i8, exp_i8, head_i8);
+                else
+                    b.encs = { { "", plain } };
+                if (declare_ok(minicpm5moe::declare, b, mk.meta(), rank, world) < 0) continue;
+                const auto& m = minicpm5moe::g_model[rank];
+                CHECK_EQ(m.g.w_bf16, !use_rot);
+                CHECK_EQ(m.trunk_rot, use_rot);
+                CHECK(m.layers[0].dense);
+                CHECK(!m.layers[1].dense);
+                CHECK(!m.layers[0].attn.head_norms);
+                CHECK(m.layers[0].attn.op_qlift != 0);
+                CHECK_EQ(m.layers[0].attn.op_q_norm, 0u);
+                CHECK_EQ(m.layers[0].attn.op_k_norm, 0u);
+                CHECK_EQ(m.layers[0].attn.op_fused != 0, use_rot);
+                CHECK_EQ(m.layers[0].attn.op_fused_kv != 0, use_rot);
+                CHECK_EQ(m.layers[1].moe.c.sigmoid_router, 1);
+                CHECK_EQ(m.layers[1].moe.c.norm_topk, 1);
+                CHECK_EQ(m.layers[1].moe.c.shared_ungated, 1);
+                CHECK(std::fabs(m.layers[1].moe.c.route_scale - 3.66) < 1e-6);
+
+                StepRun dec = run_decode(b, minicpm5moe::step, rank, world);
+                if (use_rot) {
+                    CHECK_EQ(count_issued_op(b, dec.c, "rope_table"), 1);
+                    CHECK_EQ(count_issued_op(b, dec.c, "qk_norm_rope_gate_kv_store"), 2);
+                    CHECK_EQ(count_issued_op(b, dec.c, "cast"), 0);
+                    CHECK_EQ(count_issued_op(b, dec.c, "rope"), 0);
+                    CHECK_EQ(count_issued_op(b, dec.c, "kv_store"), 0);
+                    CHECK_EQ(count_issued_op(b, dec.c, "attn_paged_gate_had_quant"), 2);
+                    if (mode == 2) {
+                        CHECK_EQ(count_issued_op(b, dec.c, "gemm_nt_q_multi"), 2);
+                        CHECK_EQ(count_issued_op(b, dec.c, "gemm_nt_q_gated"), 1);
+                        const auto pre = kit(b, {}, { 80 });
+                        const auto vp = run_passes(b, minicpm5moe::step, { pre.get() }, rank, world);
+                        CHECK_PASSES(b, vp);
+                        CHECK_EQ(count_issued_op(b, *vp[0], "cast"), 2);
+                        CHECK_EQ(count_issued_op(b, *vp[0], "rope"), 4);
+                        CHECK_EQ(count_issued_op(b, *vp[0], "kv_store"), 2);
+                        if (rank == 0) {
+                            RadBuilder pb;
+                            pb.encs = b.encs;
+                            RadBuildCtx pctx = build_ctx(rank, world);
+                            pctx.max_tok = 256;
+                            pctx.shape_probe = 1;
+                            REQUIRE_EQ(minicpm5moe::declare(&pb, mk.meta(), &pctx), RAD_OK);
+                            CHECK_EQ(minicpm5moe::g_model[rank].g.max_tok,
+                                     build_ctx(rank, world).max_tok);
+                        }
+                    }
+                } else {
+                    CHECK_EQ(count_issued_op(b, dec.c, "cast"), 2);
+                    CHECK_EQ(count_issued_op(b, dec.c, "rope"), 4);
+                    CHECK_EQ(count_issued_op(b, dec.c, "attn_paged"), 2);
+                    CHECK_EQ(count_issued_op(b, dec.c, "sigmoid"), 2);
+                }
+            }
+        }
+    }
+    {
+        RadBuilder b;
+        b.encs = minicpm5moe_encs(head_i8, plain, plain, head_i8);
+        REQUIRE(declare_ok(minicpm5moe::declare, b, mk.meta(), 0, 1) >= 0);
+        const auto& m = minicpm5moe::g_model[0];
+        CHECK(!m.g.w_bf16 && !m.trunk_rot);
+        CHECK(m.attn.q != 0 && m.attn.s != 0);
+        CHECK(m.attn.q8 != 0 && m.attn.s8 != 0);
+        run_decode(b, minicpm5moe::step, 0, 1);
+    }
+}
+
+TEST(minicpm5moe_refuses_invalid_config_and_mismatched_rotation) {
+    {
+        MetaKV mk = minicpm5moe_test_meta();
+        mk.set("use_gated_attention", "false");
+        RadBuilder b;
+        b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+        RadBuildCtx ctx = build_ctx();
+        CHECK_EQ(stderr_of_rc([&] { return minicpm5moe::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+    {
+        MetaKV mk = minicpm5moe_test_meta();
+        mk.set("n_group", "2");
+        RadBuilder b;
+        b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+        RadBuildCtx ctx = build_ctx();
+        CHECK_EQ(stderr_of_rc([&] { return minicpm5moe::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+    {
+        MetaKV mk = minicpm5moe_test_meta();
+        RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_U8, 1, rad::arch::RAD_I8_GROUP_WIDE);
+        rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+        rad_enc_copy_str(iq8r.transform, "fwht128");
+        RadBuilder b;
+        b.encs = {
+            { "blk.0.attn_qg.weight", iq8r },
+            { "blk.1.ffn_gate_up_exps", rad_enc_plain(RAD_BF16) },
+        };
+        RadBuildCtx ctx = build_ctx();
+        CHECK_EQ(stderr_of_rc([&] { return minicpm5moe::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+}
+
+TEST(minicpm5moe_declares_iqr_v4_and_w4nl64_experts_without_q_gated) {
+    MetaKV mk = minicpm5moe_test_meta();
+    const RadEncoding exp_i8 = fwht_enc(RAD_I8, RAD_BF16, 128);
+    const RadEncoding head_i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    const RadEncoding iqr = iqr_v4(RAD_U4);
+    REQUIRE(rad_enc_valid(&iqr));
+
+    RadEncoding w4 = rad_enc_affine(RAD_U4, RAD_F8E4M3, 1, 64);
+    rad_enc_add_plane(&w4, "scale.1", RAD_F32, 0, 0);
+    rad_enc_add_table(&w4, "table", RAD_F32, 1, 16);
+    rad_enc_copy_str(w4.transform, "fwht128");
+    REQUIRE(rad_enc_valid(&w4));
+
+    for (const RadEncoding& exp_enc : { iqr, w4 }) {
+        RadBuilder b;
+        b.encs = minicpm5moe_encs(exp_i8, exp_i8, exp_enc, head_i8);
+        REQUIRE(declare_ok(minicpm5moe::declare, b, mk.meta(), 0, 1) >= 0);
+        StepRun dec = run_decode(b, minicpm5moe::step, 0, 1);
+        CHECK_EQ(count_issued_op(b, dec.c, "moe_gemm_q_gated"), 0);
+        CHECK_EQ(count_issued_op(b, dec.c, "moe_gemm_q"), 2);
+    }
+}
+
+TEST(minicpm5moe_declares_and_steps_dspark_drafter) {
+    MetaKV mk = minicpm5moe_test_meta();
+    mk.set("draft.architectures", "Qwen3DSparkModel")
+      .set("draft.num_hidden_layers", "2")
+      .set("draft.head_dim", "128")
+      .set("draft.num_attention_heads", "4")
+      .set("draft.num_key_value_heads", "2")
+      .set("draft.intermediate_size", "512")
+      .set("draft.rms_norm_eps", "1e-06")
+      .set("draft.rope_theta", "5000000")
+      .set("draft.vocab_size", "512")
+      .set("draft.target_layer_ids", "0 1")
+      .set("draft.block_size", "7")
+      .set("draft.mask_token_id", "5")
+      .set("draft.markov_rank", "64")
+      .set("draft.markov_head_type", "vanilla");
+
+    RadArchProbe pr{};
+    REQUIRE_EQ(minicpm5moe::probe(mk.meta(), &pr), RAD_OK);
+    CHECK_EQ(pr.draft_depth, 7);
+    CHECK_EQ(pr.draft_depth_fixed, 1);
+    CHECK_EQ(pr.shape_probe_ok, 1);
+
+    const RadEncoding exp_i8 = fwht_enc(RAD_I8, RAD_BF16, 128);
+    const RadEncoding head_i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+
+    for (int world : { 1, 2 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            b.encs = minicpm5moe_encs(exp_i8, exp_i8, exp_i8, head_i8, &exp_i8);
+            RadBuildCtx ctx = spec_ctx(rank, world, 7);
+            REQUIRE_EQ(minicpm5moe::declare(&b, mk.meta(), &ctx), RAD_OK);
+            CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_BLOCK);
+            CHECK_EQ(b.drafter.depth, 7);
+            CHECK_EQ(b.drafter.block, 7);
+            CHECK_EQ(b.drafter.mask_token, 5);
+            CHECK(minicpm5moe::g_model[rank].have_ds);
+
+            const auto ver = kit(b, { 8 }, {});
+            const auto ctxp = context_pass(b, *ver);
+            const auto qry = query_pass(b, 1, 7, 7);
+            const auto v = run_passes(b, minicpm5moe::step, { ver.get(), ctxp.get(), qry.get() },
+                                      rank, world);
+            CHECK_PASSES(b, v);
+            CHECK_EQ(count_issued_op(b, *v[0], "cast"), 2);
+        }
     }
 }
