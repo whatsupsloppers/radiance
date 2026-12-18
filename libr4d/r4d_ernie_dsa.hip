@@ -1328,9 +1328,12 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_choose_kernel(
     uint32_t s = 0;
     for (int c = 0; c < nch; ++c) s += ws[(long)m * stride + kSpState + (long)c * 256 + t];
     tot[t] = s;
+    /* Read this pass's state before sel_bin_suffix's barriers: the winning thread below rewrites
+     * st[2] / st[3], and a wave reading them after that write would act on the next pass's state
+     * (a second "winner" then ORs its bin into the threshold). */
+    const uint32_t want = st[3], fixed = st[2];
     __syncthreads();
     sel_bin_suffix(tot, suf, wsum);
-    const uint32_t want = st[3], fixed = st[2];
     if (sh == 24 && suf[0] <= want) {   /* every nonzero key is taken */
         if (t == 0) { st[2] = 0u; st[6] = 1u; }
         return;

@@ -1394,7 +1394,7 @@ int ref_clamped_relu2(const RadArgs* a, RadStream) {
     const int64_t n = p_int(a, "n", numel(Y));
     const float scale = p_f32(a, "scale", 0.0f);
     if (n <= 0) return RAD_E_SHAPE;
-    if (!(scale >= 0.0f) || !std::isfinite(scale)) return RAD_E_INVAL;
+    if (!std::isfinite(scale)) return RAD_E_INVAL;   /* scale <= 0: plain relu(x)^2 */
     const int64_t rows = rows_of(Y, n);
     if (rows <= 0 || numel(X) < rows * n) return RAD_E_SHAPE;
     REF_PAR_FOR(rows * n)

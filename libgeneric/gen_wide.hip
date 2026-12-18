@@ -604,7 +604,7 @@ extern "C" int gen_rad_clamped_relu2(const RadArgs* a, RadStream s) {
     const long n = (long)gen_geti_or(a, "n", 0);
     const float scale = (float)gen_getf(a, "scale", 0.0);
     if (n <= 0) return GEN_NO(RAD_E_SHAPE);
-    if (!(scale >= 0.0f) || !std::isfinite(scale)) return GEN_NO(RAD_E_INVAL);
+    if (!std::isfinite(scale)) return GEN_NO(RAD_E_INVAL);   /* scale <= 0: plain relu(x)^2 */
     if (!gw_float_dt(X->dtype) || !gw_float_dt(Y->dtype)) return GEN_NO(RAD_E_DTYPE);
     const long rows = gen_numel(Y) / n;
     if (rows <= 0 || gen_numel(X) < rows * n) return GEN_NO(RAD_E_SHAPE);

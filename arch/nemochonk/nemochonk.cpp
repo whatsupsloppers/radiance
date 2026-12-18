@@ -1318,7 +1318,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * the release), so `num-speculative-tokens: auto` resolves to it; a serial head runs at any
      * depth up to the GDP anchor's window, so it is not fixed. Without the head, `auto` is 0. */
     if (rad_meta_geti(meta, "mtp.n_layers", 0) == 1)
-        out->draft_depth = (int)rad_meta_geti(meta, "mtp.depth", 3);
+        out->draft_depth = (int)std::min<int64_t>(rad_meta_geti(meta, "mtp.depth", 3),
+                                                  rad_gdp_anchor_tmax(kGdpHeadK, kGdpHeadV, kGdpU) - 1);
     /* The tower's rows per output row (the 2 x 2 merge): an encoder pass is whole merged rows. */
     if (PixtralNative::present(meta)) {
         if (rad_meta_geti(meta, "vision_encoder.spatial_merge_size", 0) != 2)
