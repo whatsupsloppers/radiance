@@ -859,19 +859,19 @@ private:
     void                          flex_room_tick(uint64_t now_ns);
     /* Expert flex (§6.7). Each rank's slab borrows from its own reserved range (Rank::xflex), the
      * top `xflex_bytes_` of it backed; the ceiling is the loan that covers every slot carved there.
-     * xflex_tick grows it while busy, or restores surrendered backing while idle, a GiB
-     * at a time once the
-     * slab has filled what it holds; xflex_give recalls and unbacks it, between steps. */
+     * xflex_tick grows it while busy, or restores surrendered backing while idle, up to a GiB
+     * at a time once the slab has filled what it holds; xflex_give recalls and unbacks it
+     * between steps. */
     std::atomic<int64_t>          xflex_bytes_{0};
     std::atomic<int64_t>          xflex_want_{0};
     ExpertFlexRestore             xflex_restore_;  /* step-loop state, reset on park */
     int64_t                       xflex_cap_ = 0;
     int64_t                       xflex_claimed_ = 0;       /* the claim's expert bytes a card */
     uint64_t                      xflex_ns_ = 0, xflex_busy_ns_ = 0, xflex_retry_ns_ = 0;
-    void                          xflex_tick(bool busy);
+    void                          xflex_tick(bool busy, const std::vector<int>& cards);
     int64_t                       xflex_give(int64_t bytes);
     int64_t                       xflex_settle();
-    int                           xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory);
+    int                           xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory, const std::vector<int>& cards);
     /* run_quiet's handoff to the step loop (quiet_service). */
     std::mutex quiet_call_mu_;  /* one caller owns the pending callback through completion */
     std::mutex                    quiet_mu_;

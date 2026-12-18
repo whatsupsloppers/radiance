@@ -717,7 +717,7 @@ int64_t Engine::xflex_give(int64_t bytes) {
  * left fewer pages on one rank than the fleet's conservative maximum reports. Never skip those
  * pages just because another rank still has them. A failed grow keeps its partial backing
  * charged and its old loans unchanged; rolling back the whole range could unmap live experts. */
-int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory) {
+int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory, const std::vector<int>& cards) {
     if (bytes <= 0 || memory.rank_count() != ranks_.size()) return RAD_E_INVAL;
     int64_t missing = 0;
     for (size_t rank = 0; rank < ranks_.size(); ++rank) {
@@ -726,12 +726,12 @@ int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory) {
         missing = std::max(missing, bytes - range.committed_bytes(range.size() - bytes, bytes));
     }
     const bool granted = missing > 0;
-    if (granted && !broker_->flex_grow(rank_devices(), missing)) return RAD_E_FULL;
+    if (granted && !broker_->flex_grow(cards, missing)) return RAD_E_FULL;
     struct Reservation {
         VramBroker* broker;
         ~Reservation() { if (broker) broker->flex_done(); }
     } reservation{granted ? broker_ : nullptr};
-    TpCardPause pause(rank_devices());
+    TpCardPause pause(cards);
     for (size_t rank = 0; rank < ranks_.size(); ++rank) {
         int status = memory.select(rank);
         if (status >= 0) {
@@ -774,14 +774,13 @@ int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory) {
 }
 
 /* Every tenth of a second on the step loop. While recently busy, or restoring backing a
- * peer's recall removed, the slab grows a GiB at a time into memory the fleet says no model
+ * peer's recall removed, the slab grows by up to a GiB into memory the fleet says no model
  * holds. Idle restoration stops at its previous watermark and never advertises eviction demand.
- * The slab grows
- * again only once the units fill what it already has, leaving no more than the turnover slots and
+ * The slab grows again only once the units fill what it already has, leaving no more than the turnover slots and
  * half a step empty (an empty slot is VRAM nothing uses). A refusal is remembered, so the fleet
  * can make room for it (expert_flex_wanted), and asked again a second later; a backing that fails
  * waits five seconds. */
-void Engine::xflex_tick(bool busy) {
+void Engine::xflex_tick(bool busy, const std::vector<int>& cards) {
     if (xflex_cap_ <= 0 || !broker_) return;
     const uint64_t now = rad_mono_ns();
     if (busy) xflex_busy_ns_ = now;
@@ -805,10 +804,22 @@ void Engine::xflex_tick(bool busy) {
     if (now < xflex_retry_ns_ || (idle_restore && !xflex_restore_.ready(now))) return;
     const Mover& m0 = ranks_[0]->mover;
     const int64_t g = std::max<int64_t>(VMem::granularity(), 1);
-    const int64_t step = std::min<int64_t>(((int64_t)1 << 30) / g * g, limit - usable);
-    /* Still filling: what the loans offer and no unit holds, past the slots kept free for swaps. */
-    const int64_t kept = m0.turnover_bytes();
-    if (usable == cur && m0.flex_offered_bytes() - m0.flex_used_bytes() > kept + step / 2) return;
+    int64_t step = std::min<int64_t>(((int64_t)1 << 30) / g * g, limit - usable);
+    if (usable == cur) {
+        const int64_t spare = m0.flex_offered_bytes() - m0.flex_used_bytes() - m0.turnover_bytes();
+        if (spare > step / 2) return;
+        /* Fit the tail of the tightest card without remapping for every spare page. Only
+         * size ordinary growth here: a repair can need fewer pages than its loan delta.
+         * Room is a hint; flex_grow still reserves the exact bytes across all ranks. */
+        const int64_t chunk = align_up(int64_t{128} << 20, g);
+        if (step > chunk) {
+            const int64_t room = broker_->flex_room(cards);
+            if (room < step) {
+                step = room / chunk * chunk;
+                if (step > 0 && spare > step / 2) return;
+            }
+        }
+    }
     struct RankMemory final : ExpertMemoryOps {
         std::vector<std::unique_ptr<Rank>>& ranks;
         explicit RankMemory(std::vector<std::unique_ptr<Rank>>& r) : ranks(r) {}
@@ -817,7 +828,7 @@ void Engine::xflex_tick(bool busy) {
         int select(size_t rank) override { return rad_dev_set(ranks[rank]->device); }
     } memory(ranks_);
     const int64_t to = usable + step;
-    const int status = xflex_grow_to(to, memory);
+    const int status = step > 0 ? xflex_grow_to(to, memory, cards) : RAD_E_FULL;
     (void)rad_dev_set(ranks_[0]->device);
     if (status < 0) {
         if (status == RAD_E_FULL) {
@@ -1879,7 +1890,7 @@ int Engine::step_loop() {
             }
             expire_tick(rad_mono_ns());
             loan_tick(/*idle=*/true);
-            xflex_tick(/*busy=*/false);
+            xflex_tick(/*busy=*/false, tp_cards);
             /* A request (or a cancel, a park, a quiet call) wakes the wait at once; otherwise it
              * lengthens, up to 20 ms, which the periodic idle work above tolerates. Polling at
              * 1 ms woke an idle engine a thousand times a second. */
@@ -2302,7 +2313,7 @@ int Engine::step_loop() {
                 }
                 tp_lock.reset();
             }
-            xflex_tick(/*busy=*/true);
+            xflex_tick(/*busy=*/true, tp_cards);
         }
         const uint64_t now = rad_mono_ns();
         arena_tick(now);

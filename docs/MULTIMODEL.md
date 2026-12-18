@@ -114,6 +114,7 @@ A `<stem>.metadata.json` beside an adapter's `<stem>.safetensors`, the file Comf
       max-mib: 16384       # per-card VRAM ceiling for expert_tiered experts
   ```
   When spare VRAM is available on a card, resident models grow their flex KV and `expert_tiered` expert slabs up to their ceilings (`max-tokens` / `max-mib`). When another model needs room to load or a higher-priority model claims memory, the fleet shrinks flex pools back toward their floors (`min-tokens` / `min-mib`) before parking or unloading any resident model.
+  Expert slabs grow by up to 1 GiB per card at a time. If less fits, they can use smaller 128 MiB increments, rounded to the device allocation granularity. All ranks grow together, so the card with the least room after headroom and safety reserves limits the increase. No configuration change is needed.
 - **Model Metadata (`metadata:`):** A mapping of your own keys on a model or virtual id, with any YAML values (scalars, lists, mappings). Its `/v1/models` cards, and its aliases' cards, carry it as a top-level `metadata` object, cold, parked or resident alike, so a client can keep display names and hints in the fleet file. Radiance never reads it, a change applies on reload without touching the engine, and it cannot be a default.
 
 ### Pool Routing
