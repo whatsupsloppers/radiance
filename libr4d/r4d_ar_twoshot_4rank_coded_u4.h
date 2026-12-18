@@ -58,8 +58,11 @@ __device__ __forceinline__ int4 pack_bf16_f32(const float* v) {
 
 __device__ __forceinline__ unsigned pack_wave_bases(unsigned base) {
   // Zero-LDS DPP16 + permlanex16 gather: lane 0 receives b0 | (b1<<8) | (b2<<16) | (b3<<24).
-  const unsigned b01 = base | (r4d_xor_lane_u32<8>(base) << 8);
-  return b01 | (r4d_xor_lane_u32<16>(b01) << 16);
+  // Use __shfl_xor rather than DPP/permlanex16: only lane 0 consumes the packed word, and the
+  // compiler may sink a pure DPP chain under the lane-0 branch, where the partner lanes do not
+  // execute the instruction (inactive lanes read 0 or themselves) so bytes 2..3 come out wrong.
+  const unsigned b01 = base | (__shfl_xor(base, 8, 32) << 8);
+  return b01 | (__shfl_xor(b01, 16, 32) << 16);
 }
 
 // Zero-LDS DPP16 lossless 12-bit BF16 ARC encoder (bit-identical to r4d_arc_enc in r4d_ar_arc.h,
