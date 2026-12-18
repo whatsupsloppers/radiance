@@ -299,13 +299,20 @@ if [ -n "$HIPC" ]; then
     for o in $(find "$td" -name '*.hip.o' | sort); do
       rel="${o#$td/}"
       f=$(basename "$o")
-      [ -f "$od/$rel" ] || fail "$lib's $rel has no out-of-tree twin"
+      # In the tree, a source outside the library's own directory (libr3d's
+      # ../libhalo/halo_ar_entry.hip) makes an object under "__/", CMake's "..". Out of tree the
+      # library is a project of its own, and CMake names that object by the source's absolute path.
+      tw="$od/$rel"
+      case $rel in
+        __/*) [ -f "$tw" ] || tw=$(find "$od" -path "*/${rel#__/}" | head -n 1) ;;
+      esac
+      [ -n "$tw" ] && [ -f "$tw" ] || fail "$lib's $rel has no out-of-tree twin"
       if ! fatbin "$o"; then
-        if fatbin "$od/$rel"; then fail "$lib's $rel has device code out of tree only"; fi
+        if fatbin "$tw"; then fail "$lib's $rel has device code out of tree only"; fi
         continue
       fi
       for t in $("$L/clang-offload-bundler" --type=o --input="$W/co/fb" --list | grep -v '^host-'); do
-        [ "$(code "$o" "$t")" = "$(code "$od/$rel" "$t")" ] ||
+        [ "$(code "$o" "$t")" = "$(code "$tw" "$t")" ] ||
           fail "$lib's $rel compiles to different device code for $t out of tree"
         n=$((n + 1))
       done
