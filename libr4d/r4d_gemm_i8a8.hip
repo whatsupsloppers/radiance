@@ -523,23 +523,21 @@ void r4dchain_gemm_i8a8_narrow(R4D_NARROW_PARAMS) {
 // tile takes 5). Here a block is one 16-row weight tile and its KW waves stride K by scale group
 // (wave w takes groups w, w + KW, ..), as the IQR tile's do: the weight's fragments and the
 // activation's are read straight from global memory, a group's int32 sums fold once with its
-// (row, group) and (token, group) scales, and the waves' partials meet in LDS in ascending wave
-// order. No scratch, no counters and no block barrier in the K loop. A block multiplies its weight
-// tile against NT token tiles of sixteen; token columns past M read token M - 1 and are not stored. The sum order is this tile's own (per wave, then across waves,
-// whatever N and M are), so its output is the product within f32 rounding, not the narrow tile's
-// bytes.
+// (row, group) and (token, group) scales, in ascending group order. No scratch, no counters and
+// no shared memory: a block is one wave and multiplies its weight tile against NT token tiles of
+// sixteen; token columns past M read token M - 1 and are not stored. The sum order is this
+// tile's own (ascending groups, whatever N and M are), so its output is the product within f32
+// rounding, not the narrow tile's bytes.
 #define R4D_I8KPAR_PARAMS                                                                      \
     const uint8_t* __restrict__ Ap, const uint16_t* __restrict__ Sa,                           \
     const int8_t* __restrict__ Bp, const float* __restrict__ Sb, uint16_t* __restrict__ C,     \
     uint32_t rows, uint32_t cols, uint32_t M, uint32_t b_ld, uint32_t sb_ld
 /* `rt` is the block's 16-row weight tile: its blockIdx.x, or its place in a slice of the
  * several-weight form (gemm_i8_kpar_multi_kernel). */
-template <uint32_t KW, uint32_t SB, uint32_t NT>
+template <uint32_t SB, uint32_t NT>
 __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt) {
     constexpr uint32_t kUG = SB / kBlock;   /* 128-K units a scale group */
-    __shared__ float s_red[KW][NT][8 * kWave];
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
-    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
     const uint32_t ngrp = cols / SB, nunit = cols / kBlock;
     const uint32_t ksuper = cols / r4d_fp8::kSuperK;
     /* Token tile j is tokens 16 j .. 16 j + 15; a column past M reads token M - 1. */
@@ -576,18 +574,16 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
      * further tile's fragments a tile ahead. */
     Stage8 ac[2], an[2];
     i2v bc[8], bn[8], bq[2][8];
-    if (wave < ngrp) {
-        aload(wave * kUG, ac);
-        bload(0u, wave * kUG, bc);
-    }
-    for (uint32_t g = wave; g < ngrp; g += KW) {
+    aload(0u, ac);
+    bload(0u, 0u, bc);
+    for (uint32_t g = 0; g < ngrp; ++g) {
         f8v raw[NT];   /* int32 sums */
 #pragma unroll
         for (uint32_t j = 0; j < NT; ++j) raw[j] = acc_zero();
 #pragma unroll
         for (uint32_t h = 0; h < kUG; ++h) {
             const uint32_t u = g * kUG + h;
-            const uint32_t un = h + 1u < kUG ? u + 1u : (g + KW) * kUG;
+            const uint32_t un = h + 1u < kUG ? u + 1u : (g + 1u) * kUG;
             if (un < nunit) {
                 aload(un, an);
                 bload(0u, un, bn);
@@ -623,23 +619,6 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
             }
         }
     }
-    if constexpr (KW > 1u) {
-#pragma unroll
-        for (uint32_t j = 0; j < NT; ++j)
-#pragma unroll
-            for (uint32_t t = 0; t < 8; ++t) s_red[wave][j][t * kWave + lane] = out[j][t];
-        lds_barrier();
-        if (wave != 0u) return;
-#pragma unroll
-        for (uint32_t j = 0; j < NT; ++j)
-#pragma unroll
-            for (uint32_t t = 0; t < 8; ++t) {
-                float a = 0.0f;
-#pragma unroll
-                for (uint32_t w = 0; w < KW; ++w) a += s_red[w][j][t * kWave + lane];
-                out[j][t] = a;
-            }
-    }
 #pragma unroll
     for (uint32_t j = 0; j < NT; ++j) {
         const uint32_t tok = j * 16u + col;
@@ -650,13 +629,12 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
     }
 }
 
-// The kernel around the body, whose waves past the first return after the fold: CH `r4dchain` is
-// the chained form (r4d_chain.h).
-template <uint32_t KW, uint32_t SB, uint32_t NT, class CH>
-__global__ __launch_bounds__(KW * kWave) R4D_WAVES(6)
+// The kernel around the body: CH `r4dchain` is the chained form (r4d_chain.h).
+template <uint32_t SB, uint32_t NT, class CH>
+__global__ __launch_bounds__(kWave) R4D_WAVES(6)
 void gemm_i8_kpar_kernel(R4D_I8KPAR_PARAMS) {
     if (CH::on) r4d_chain_wait_vec();
-    gemm_i8_kpar_body<KW, SB, NT>(Ap, Sa, Bp, Sb, C, rows, cols, M, b_ld, sb_ld, blockIdx.x);
+    gemm_i8_kpar_body<SB, NT>(Ap, Sa, Bp, Sb, C, rows, cols, M, b_ld, sb_ld, blockIdx.x);
     if (CH::on) r4d_chain_done();
 }
 #undef R4D_I8KPAR_PARAMS
@@ -675,15 +653,15 @@ struct I8KparSlices {
     uint32_t        n;
 };
 
-template <uint32_t KW, uint32_t SB, uint32_t NT, class CH>
-__global__ __launch_bounds__(KW * kWave) R4D_WAVES(6)
+template <uint32_t SB, uint32_t NT, class CH>
+__global__ __launch_bounds__(kWave) R4D_WAVES(6)
 void gemm_i8_kpar_multi_kernel(I8KparSlices S, uint32_t cols, uint32_t M) {
     if (CH::on) r4d_chain_wait_vec();
     const uint32_t b = blockIdx.x;
     uint32_t s = 0, beg = 0;
     while (s + 1u < S.n && b >= S.end[s]) beg = S.end[s++];
-    gemm_i8_kpar_body<KW, SB, NT>(S.w[s], S.ws[s], S.a[s], S.as[s], S.c[s], S.rows[s], cols, M,
-                                  S.a_ld[s], S.sa_ld[s], b - beg);
+    gemm_i8_kpar_body<SB, NT>(S.w[s], S.ws[s], S.a[s], S.as[s], S.c[s], S.rows[s], cols, M,
+                              S.a_ld[s], S.sa_ld[s], b - beg);
     if (CH::on) r4d_chain_done();
 }
 
@@ -1097,28 +1075,26 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
     const bool split_pinned = g_split_waves_force.load(std::memory_order_relaxed) != 0u;
     if (!split_pinned && M <= 64 && (M <= 48 || N < 8192) &&
         ((uintptr_t)c & 15u) == 0u) {
-        const uint32_t ngrp = (uint32_t)(K / grp);
         const uint32_t knt = ((uint32_t)M + 15u) / 16u;
         const dim3 kgrid((uint32_t)N / 16u);
-#define R4D_I8K_E(kw_, sb_, nt_, ch_)                                                          \
-        emit_rc = R4D_EMIT(stream, (gemm_i8_kpar_kernel<kw_, sb_, nt_, ch_>), kgrid,          \
-                           dim3(kw_ * kWave), 0, (const uint8_t*)wq, (const uint16_t*)ws,      \
+        /* One wave a block, with no cross-wave fold. A block used to split K across
+         * min(ngrp, 4) waves and sum their partials through LDS after a workgroup barrier; the
+         * four-wave form produced rare single-token deviations on 4x R9700 (the mechanism is not
+         * known, and stronger barriers did not remove them), while one wave never did. */
+#define R4D_I8K_E(sb_, nt_, ch_)                                                               \
+        emit_rc = R4D_EMIT(stream, (gemm_i8_kpar_kernel<sb_, nt_, ch_>), kgrid,               \
+                           dim3(kWave), 0, (const uint8_t*)wq, (const uint16_t*)ws,            \
                            (const int8_t*)a, (const float*)ascale, (uint16_t*)c, (uint32_t)N,  \
                            (uint32_t)K, (uint32_t)M, (uint32_t)a_ld, (uint32_t)sa_ld)
-#define R4D_I8K(kw_, sb_, nt_)                                                                 \
-        do { if (chain) R4D_I8K_E(kw_, sb_, nt_, r4dchain);                                    \
-             else       R4D_I8K_E(kw_, sb_, nt_, R4dUnchained); } while (0)
-#define R4D_I8K_NT(kw_, sb_)                                                                   \
-        do { if (knt == 1u)      R4D_I8K(kw_, sb_, 1u);                                        \
-             else if (knt == 2u) R4D_I8K(kw_, sb_, 2u);                                        \
-             else if (knt == 3u) R4D_I8K(kw_, sb_, 3u);                                        \
-             else                R4D_I8K(kw_, sb_, 4u); } while (0)
-#define R4D_I8K_KW(sb_)                                                                        \
-        do { if (ngrp >= 4u)      R4D_I8K_NT(4u, sb_);                                         \
-             else if (ngrp >= 2u) R4D_I8K_NT(2u, sb_);                                         \
-             else                 R4D_I8K_NT(1u, sb_); } while (0)
-        if (wide) R4D_I8K_KW(256u); else R4D_I8K_KW(128u);
-#undef R4D_I8K_KW
+#define R4D_I8K(sb_, nt_)                                                                      \
+        do { if (chain) R4D_I8K_E(sb_, nt_, r4dchain);                                        \
+             else       R4D_I8K_E(sb_, nt_, R4dUnchained); } while (0)
+#define R4D_I8K_NT(sb_)                                                                        \
+        do { if (knt == 1u)      R4D_I8K(sb_, 1u);                                            \
+             else if (knt == 2u) R4D_I8K(sb_, 2u);                                            \
+             else if (knt == 3u) R4D_I8K(sb_, 3u);                                            \
+             else                R4D_I8K(sb_, 4u); } while (0)
+        if (wide) R4D_I8K_NT(256u); else R4D_I8K_NT(128u);
 #undef R4D_I8K_NT
 #undef R4D_I8K
 #undef R4D_I8K_E
@@ -1416,17 +1392,11 @@ extern "C" int r4d_rad_gemm_i8a8_multi(const RadArgs* a, RadStream stream) {
     if (S.n == 0) return R4D_NO(RAD_E_SHAPE);
     if (M < 1 || M > 16) return R4D_NO(RAD_E_SHAPE);
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
-    const uint32_t ngrp = (uint32_t)(K / (long long)kBlock);
     int rc = RAD_OK;
-#define R4D_I8M_E(kw_, ch_)                                                                    \
-    rc = R4D_EMIT(stream, (gemm_i8_kpar_multi_kernel<kw_, kBlock, 1u, ch_>), dim3(blocks),    \
-                  dim3(kw_ * kWave), 0, S, (uint32_t)K, (uint32_t)M)
-#define R4D_I8M(kw_)                                                                           \
-    do { if (chain) R4D_I8M_E(kw_, r4dchain); else R4D_I8M_E(kw_, R4dUnchained); } while (0)
-    if (ngrp >= 4u)      R4D_I8M(4u);
-    else if (ngrp >= 2u) R4D_I8M(2u);
-    else                 R4D_I8M(1u);
-#undef R4D_I8M
+#define R4D_I8M_E(ch_)                                                                         \
+    rc = R4D_EMIT(stream, (gemm_i8_kpar_multi_kernel<kBlock, 1u, ch_>), dim3(blocks),         \
+                  dim3(kWave), 0, S, (uint32_t)K, (uint32_t)M)
+    if (chain) R4D_I8M_E(r4dchain); else R4D_I8M_E(R4dUnchained);
 #undef R4D_I8M_E
     return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_SHAPE;
 }

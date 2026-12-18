@@ -512,9 +512,9 @@ static void cross_check(const Plugin& pl) {
     ok("the tiled LoRA rows outrank the scalar rows they shadow (at every M)",
        p_lsc > 0 && p_lec > 0 && p_lsw > p_lsc && p_lsq > p_lsc && p_let > p_lec);
 
-    /* r4d_cfg_ar's fence rule (r4d_rows.cpp, kArFenceFromElems = 131072): a four-rank message
-     * of at least that many elements takes drain 1, a smaller one or any other width keeps the
-     * default drain 3. The world comes from the `world_size` parameter, else RadArgs. */
+    /* r4d_cfg_ar's fence rule (r4d_rows.cpp): every four-rank message takes drain 1, at any
+     * size; any other width keeps the default drain 3. The world comes from the `world_size`
+     * parameter, else RadArgs. */
     void (*cfg_ar)(const RadArgs*, R4dArCfg*) = nullptr;
     if (sym(pl.h, "r4d_cfg_ar", &cfg_ar)) {
         auto drain = [&](int64_t numel, int world, bool param) {
@@ -540,13 +540,15 @@ static void cross_check(const Plugin& pl) {
             cfg_ar(&a, &c);
             return c.drain;
         };
-        ok("r4d_cfg_ar: four-rank messages from 131072 elements take the full fence (drain 1)",
+        ok("r4d_cfg_ar: four-rank messages of every size take the full fence (drain 1)",
            drain(131072, 4, true) == 1 && drain(1 << 22, 4, true) == 1 &&
-           drain(131072, 4, false) == 1);
-        ok("r4d_cfg_ar: smaller four-rank messages and other widths keep the store wait (drain 3)",
-           drain(131071, 4, true) == 3 && drain(5376, 4, true) == 3 &&
-           drain(1 << 22, 2, true) == 3 && drain(1 << 22, 2, false) == 3 &&
-           drain(1 << 22, 8, true) == 3 && drain(1 << 22, 3, true) == 3);
+           drain(131072, 4, false) == 1 && drain(131071, 4, true) == 1 &&
+           drain(61440, 4, true) == 1 && drain(15360, 4, true) == 1 &&
+           drain(5376, 4, true) == 1 && drain(1, 4, true) == 1);
+        ok("r4d_cfg_ar: other widths keep the store wait (drain 3)",
+           drain(131072, 2, true) == 3 && drain(1 << 22, 2, true) == 3 &&
+           drain(1 << 22, 2, false) == 3 && drain(1 << 22, 8, true) == 3 &&
+           drain(1 << 22, 3, true) == 3 && drain(5376, 1, true) == 3);
     }
     /* The OCP-MXFP4 rows by row count: the bands overlap, and the priority picks. */
     {

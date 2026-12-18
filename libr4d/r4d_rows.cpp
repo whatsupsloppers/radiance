@@ -4944,7 +4944,7 @@ ROW_DEV_NOTUNE("gemm_fp8a8_tiled", "gemm_nt_q", "gemm",
     R4D_PRIO_GEMM_FP8_TILED, cGemmNtFp8A8Tiled, r4d_rad_gemm_fp8a8_tiled, nullptr, r4d_rad_layout_fp8_block, r4d_rad_relayout_fp8_block, nullptr, r4d_rad_unrelayout_fp8_block),
 
 ROW_DEV_NOTUNE("gemm_i8a8_nt_m16", "gemm_nt_q", "gemm",
-    "the narrow int8 GEMM: a wave's 16 weight rows against up to four 16-token tiles with the iu8 WMMA, split-K over the call's scratch, the weight's scale per row; an unchained launch instead takes the K-parallel tile (a block a 16-row weight tile, its waves across K, no split scratch), whose output is the product within f32 rounding",
+    "the narrow int8 GEMM: a wave's 16 weight rows against up to four 16-token tiles with the iu8 WMMA, split-K over the call's scratch, the weight's scale per row; an unchained launch instead takes the K-parallel tile (a block a 16-row weight tile, one wave, no split scratch), whose output is the product within f32 rounding",
     "M <= 64; K a multiple of 128; N a multiple of 16",
     "i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per ROW per 128 K, bf16 C; int32 accumulation within a 128-K block, folded to f32 at its end. dtype i8a8h: the weight rotated by a 128-wide Hadamard, the 1/128 in its scale, against had_quant_act_i8g's activation",
     R4D_PRIO_GEMM_I8_M16, cGemmNtI8A8M16, r4d_rad_gemm_i8a8_m16, r4d_rad_gemm_i8a8_m16_scratch, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block),
@@ -6614,27 +6614,23 @@ extern "C" void r4d_cfg_mxfp4_tiled(const RadArgs* a, R4dMxTileCfg* out) {
 extern "C" void r4d_cfg_split(const RadArgs* a, R4dSplitCfg* out) {
     out->splits = TUNE(a, tAttnSplit, "splits");
 }
-/* Four-rank collectives of at least kArFenceFromElems elements take drain 1, every thread's full
- * system fence before the flag, instead of the per-wave store wait. Without it a peer has been seen
- * to read stale scratch on 4x R9700 behind an EPYC root complex: a prefill all-reduce at the first
- * reuse of a double-buffered slot, on a freshly started server. The publisher's single writeback
- * and Relaxed Ordering off do not prevent it; the fence does, and the mechanism below it is not
- * known. The threshold, 24 rows of a 5376-wide trunk, lies above every decode and verify height
- * and below every prefill chunk, so decode pays nothing (the fence would cost it about 0.7%) and a
- * four-rank prefill about 0.5-0.8%. Two ranks have their own handshake and never take it. The
- * bytes are the same either way; only when the flag goes out moves. */
-static constexpr long long kArFenceFromElems = 131072;
-
+/* Four-rank collectives take drain 1, every thread's full system fence before the flag, at every
+ * message size instead of the per-wave store wait. Without it a peer has been seen to read stale
+ * scratch on 4x R9700 behind an EPYC root complex: a prefill all-reduce at the first reuse of a
+ * double-buffered slot, and the smaller decode all-reduce and all-gather messages, on a freshly
+ * started server. The publisher's single writeback and Relaxed Ordering off do not prevent it;
+ * the fence does, and the mechanism below it is not known. The old rule applied the fence only to
+ * 131072 elements and up (24 rows of a 5376-wide trunk), leaving decode's smaller handshakes on
+ * the store wait; every four-rank message takes the same transport, so every one takes the fence.
+ * Two ranks have their own handshake and never take it. The bytes are the same either way; only
+ * when the flag goes out moves. */
 extern "C" void r4d_cfg_ar(const RadArgs* a, R4dArCfg* out) {
     out->nblocks  = TUNE(a, tAr, "nblocks");
     out->nthreads = TUNE(a, tAr, "nthreads");
     out->drain    = TUNE(a, tAr, "drain");
     out->acq      = TUNE(a, tAr, "acq");
     out->pub      = 1;                 /* not an axis; see the note at tAr */
-    /* Operand 0 is the message on every collective that reads this (all_reduce's x, a junction's
-     * [M, n] input, all_gather's source). */
-    if (a && a->t && a->n_t > 0 && rad_tensor_numel(&a->t[0]) >= kArFenceFromElems &&
-        r4d_geti_or(a, "world_size", a->world_size) == 4)
+    if (r4d_geti_or(a, "world_size", a ? a->world_size : 0) == 4)
         out->drain = 1;
 }
 extern "C" int r4d_cfg_ar_tail(const RadArgs* a) {
