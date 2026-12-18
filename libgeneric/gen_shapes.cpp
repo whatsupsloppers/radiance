@@ -415,6 +415,20 @@ extern "C" int gen_shape_unary(const RadParam* p, int n_p, int operand, RadOpdDe
     GEN_RET(opd(D, M, n), opd(D, M, n));
 }
 
+extern "C" int gen_shape_wide_read(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = PI("M"), n = PI("n"), hc = PI("hc");
+    if (M <= 0 || n <= 0 || hc <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = DT("dtype");
+    GEN_RET(opd(D, M, hc, n), opd(D, hc), opd(D, M, n));
+}
+
+extern "C" int gen_shape_wide_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = PI("M"), n = PI("n"), hc = PI("hc");
+    if (M <= 0 || n <= 0 || hc <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = DT("dtype");
+    GEN_RET(opd(D, M, hc, n), opd(D, M, n), opd(D, hc), opd(D, hc));
+}
+
 extern "C" int gen_shape_pair_argmax(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = PI("M"), n = PI("n");
     if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;

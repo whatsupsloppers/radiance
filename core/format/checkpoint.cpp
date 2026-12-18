@@ -3154,7 +3154,12 @@ void Checkpoint::detect_import() {
         return false;
     };
     const std::string qm = qc("quant_method");
-    if (qm == "fp8" && qc("expert_dtype") == "mxfp4") {
+    if (qm == "mxfp4") {
+        /* OCP MXFP4 routed experts as the Mistral-native checkpoint packs them: U8
+         * `X.weight` [N, K/2] (two E2M1 codes a byte) beside U8 `X.weight_scale` [N, K/32]
+         * (one E8M0 exponent per 32 of K). Plain BF16/F32 trunk tensors pass through stock. */
+        import_ = Import::Mxfp4;
+    } else if (qm == "fp8" && qc("expert_dtype") == "mxfp4") {
         /* ERNIE-5.5 mixed-precision checkpoint: MoE routed experts packed as I8 MXFP4 with
          * F8_E8M0 `_scale_inv` (group 32), trunk/MTP weights as 128x128 block F8_E4M3 with
          * F32 `_scale_inv` (exact pow2 in BF16). */
@@ -3666,7 +3671,8 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         return commit(push_view(std::move(c)), sc);
     }
 
-    if (im == Import::QuarkMx || im == Import::ParoMx || im == Import::ParoM2) {
+    if (im == Import::QuarkMx || im == Import::ParoMx || im == Import::ParoM2 ||
+        im == Import::Mxfp4) {
         const Mxfp4Desc desc = { RAD_U8, RAD_U8, "_scale", im == Import::ParoM2 };
         const SrcTensor* w = find(name);
         const SrcTensor* e = w ? find(name + desc.scale_suffix) : nullptr;

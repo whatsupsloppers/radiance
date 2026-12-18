@@ -723,8 +723,11 @@ struct GateQuant {
     rad_op op_q = 0;
     /* act "relu2" (Nemotron-H's ungated experts): `gate_up` is one part, n wide, and `op` is
      * act_mul's relu over it twice, relu(x)^2 into the bf16 plane, which `op_q` quantises (rotated
-     * for a rotated weight). No fused form yet: the plane is written either way. */
+     * for a rotated weight). No fused form yet: the plane is written either way.
+     * relu2_clamp > 0 selects `clamped_relu2` instead: relu(scale * tanh(x / scale))^2. */
     bool   ungated = false;
+    bool   ungated_clamp = false;
+    double relu2_clamp = 0.0;
 
     /* Set before declare: the product in bf16 alone, as for bf16 linears, for a consumer that
      * quantises its input itself (an int8 linear's op_q). */
@@ -762,6 +765,7 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
     clamped_fused = false;
     if (!std::isfinite(limit) || limit < 0) return RAD_E_INVAL;
     ungated = std::strcmp(act_name, "relu2") == 0;
+    ungated_clamp = ungated && relu2_clamp > 0.0;
     situ = std::strcmp(act_name, "situ") == 0;
     if (situ) {
         if (!gate_up || !a.x || n <= 0 || clipped || rot || (a.q8_fed && a.ue8m0) ||
@@ -817,18 +821,32 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
             return RAD_E_INVAL;
         const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
         want_x = true;
-        op = rw(b, RAD_OP(b, "act_mul",
-                   RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_STR("act", "relu"),
-                              RAD_STR("dtype", g.dtype)),
-                   RAD_NOWEIGHTS),
-               { gate_up }, { a.x });
+        if (ungated_clamp) {
+            if (!std::isfinite(relu2_clamp)) return RAD_E_INVAL;
+            op = rw(b, RAD_OP(b, "clamped_relu2",
+                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                  RAD_F64("scale", relu2_clamp), RAD_STR("dtype", g.dtype)),
+                       RAD_NOWEIGHTS),
+                   { gate_up }, { a.x });
+        } else {
+            op = rw(b, RAD_OP(b, "act_mul",
+                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_STR("act", "relu"),
+                                  RAD_STR("dtype", g.dtype)),
+                       RAD_NOWEIGHTS),
+                   { gate_up }, { a.x });
+        }
         if (!op) return RAD_E_INVAL;
         if (bf16) return RAD_OK;
         /* Fed rotated int8 (ActQ::q8_rot: a rotated down projection under an int8 routed
-         * arm), had_quant_act_i8g at the pair's group. */
+         * arm), had_quant_act_i8g at the pair's group. E4M3 ungated activations may be
+         * MXFP8 per-32 ue8m0 (ActQ::ue8m0), which quant_act_fp8 carries as an optional key. */
+        if (!rot && !a.q8_fed) {
+            op_q = decl_quant_act_ex(b, "quant_act_fp8", rows, n, a.cg(), g.dtype, a.ue8m0, a.x,
+                                     a.cq(), a.cs());
+            return op_q ? RAD_OK : RAD_E_INVAL;
+        }
         const char* qn = rot ? "had_quant_act_fp8"
-                       : a.q8_fed ? (a.q8_rot ? "had_quant_act_i8g" : "quant_act_i8g")
-                                  : "quant_act_fp8";
+                       : a.q8_rot ? "had_quant_act_i8g" : "quant_act_i8g";
         op_q = rw(b, RAD_OP(b, qn,
                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
                                 RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype)),
@@ -966,8 +984,12 @@ inline void GateQuant::step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0,
                                int64_t rows) const {
     if (rows <= 0) rows = T - r0;
     if (ungated) {
-        RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n), brow_slice(gate_up, r0, rows, n),
-                    brow_slice(a.x, r0, rows, n));
+        if (ungated_clamp)
+            RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n),
+                        brow_slice(a.x, r0, rows, n));
+        else
+            RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n),
+                        brow_slice(gate_up, r0, rows, n), brow_slice(a.x, r0, rows, n));
         if (op_q)
             RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, n),
                         brow_slice(a.cq(), r0, rows, n),

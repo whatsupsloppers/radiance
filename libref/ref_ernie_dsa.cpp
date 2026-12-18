@@ -135,6 +135,14 @@ int ref_dsa_token_score(const RadArgs* a, RadStream) {
         qs.shape[1] = h;
         qs.stride[1] = qs.stride[0];
         qs.stride[0] *= h;
+    } else if (h > 0 && q.rank == 2 && q.shape[1] == h * n && q.stride[1] == 1 &&
+               qs.rank == 2 && qs.shape[1] == h && gate.rank == 2 && gate.shape[1] == h) {
+        /* Row-major [T, H*n] and scales [T, H]: the MXFP8 indexer's natural layout. */
+        q.rank = 3;
+        q.shape[2] = n;
+        q.shape[1] = h;
+        q.stride[2] = 1;
+        q.stride[1] = n;
     }
 
     if (M_t < 1 || M_b < 1 || M_p < 1 || n < 4 || (n % 4) != 0 || h < 1 || h > 64 || win < 0 ||

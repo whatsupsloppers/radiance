@@ -28,6 +28,9 @@ set(GEN_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_kv_len_trim.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_ssd.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_gdn_gated_rmsnorm_h128_bf16.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_gdp.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_wide.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_gdp_scan.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_dequant_w4_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_had_quant_act_i8.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_rmsnorm_had_quant_i8.hip

@@ -1,6 +1,7 @@
 /* r4d_ernie_dsa.hip -- ERNIE-5.5 D-layer token-level Lightning Indexer & sparse Absorbed MLA:
  *   - r4d_rad_dsa_index_store: scatter token-level FP8 keys + F32 scales into paged U8 KV cache
- *   - r4d_rad_dsa_token_score: 16/32/48/64-head FP8 WMMA scoring over causal remote tokens
+ *   - r4d_rad_dsa_token_score: 1..64-head FP8 WMMA scoring over causal remote tokens (heads padded
+ *     to a multiple of 16 with zero queries and gates: NemoChonk's indexer has 4)
  *   - r4d_rad_dsa_token_select: deterministic 4-pass radix top-k union local window -> slots
  *   - r4d_rad_mla_attn_sparse (+ scratch): sparse latent MQA over physical slots + optional rope/sink
  *     (a prefill chunk at 64 heads: the WMMA form of r4d_latent_mqa_wmma.h)
@@ -83,6 +84,7 @@ struct TokenScoreMeta {
     long qr, qh, qsr, qsc, gr, gc, kp, kt, btr, btc, cur, pos_s, op;
     int  rows, cols, seqs, pages, bs, window, row0;
     float norm;
+    int  h;       /* live heads; HEADS - h padding heads score zero */
     int  kiter;   /* key tiles a block */
 };
 
@@ -140,14 +142,18 @@ __global__ __launch_bounds__(HEADS * 2) void dsa_token_score_kernel(
         return;
     }
 
+    /* A padding head (h >= m.h) has a zero query and a zero coefficient: relu(0) * 0 adds an
+     * exact zero to every key's sum. */
     if (tid < HEADS)
-        coeffs[tid] = qs[(long)r * m.qsr + (long)tid * m.qsc] *
-                      gate[(long)r * m.gr + (long)tid * m.gc];
+        coeffs[tid] = tid < m.h ? qs[(long)r * m.qsr + (long)tid * m.qsc] *
+                                      gate[(long)r * m.gr + (long)tid * m.gc]
+                                : 0.0f;
 
     for (int j = tid; j < HEADS * 32; j += kThreads) {
         const int h = j >> 5;
         const int d = (j & 31) * 4;
-        *(uint32_t*)(qa + h * 136 + d) = bytes4(q + (long)r * m.qr + (long)h * m.qh + d);
+        *(uint32_t*)(qa + h * 136 + d) =
+            h < m.h ? bytes4(q + (long)r * m.qr + (long)h * m.qh + d) : 0u;
     }
 
     for (int t0 = tb; t0 < tend; t0 += kScoreKeys) {
@@ -212,6 +218,160 @@ __global__ __launch_bounds__(HEADS * 2) void dsa_token_score_kernel(
                     (pages[i] >= 0) ? total * scales[i] * m.norm : -INFINITY;
             }
         }
+    }
+}
+
+/* ====================================================================== dsa_token_score, 4 heads */
+
+/* The NemoChonk indexer rows below (4-head score, context-scaling select) come from hazyumps'
+ * parallel NemoChonk port, upstream PR #1394 (commits 77397c27, bbf93b22). */
+/* NemoChonk's indexer has 4 heads, so a 16-row WMMA tile holds 4 query rows x 4 heads (tile row
+ * 4r + h). The padded kernel above spends 12 of 16 rows on zero queries. Here a block takes RG
+ * tiles and stages each 64-key tile once for all of them, so the key bytes read per scored
+ * (row, key) fall by the tile count. Each lane sums its four heads in the padded kernel's order
+ * (h = 0..3, then the zero pads), so the scores are that kernel's bit for bit. Rows share a key
+ * tile only in a one-sequence batch (m.seqs == 1); otherwise a block is one row. */
+constexpr int kP4Threads = 128;  /* four waves; a wave scores 16 of a tile's 64 keys */
+constexpr int kP4Keys    = 64;
+constexpr int kP4Iter    = 16;   /* most key tiles a block walks, so its queries are staged once */
+
+template <int RG>
+__global__ __launch_bounds__(kP4Threads) void dsa_token_score4_kernel(
+    const uint8_t* __restrict__ q, const float* __restrict__ qs,
+    const float* __restrict__ gate, const uint8_t* __restrict__ cache,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, float* __restrict__ out, TokenScoreMeta m, int rpt,
+    int kiter) {
+    constexpr int kSlots = RG * 16;  /* WMMA rows of the block: tile * 16 + 4 * row + head */
+
+    __shared__ __align__(16) uint8_t qa[kSlots * 136];
+    __shared__ __align__(16) uint8_t kb[kP4Keys * 136];
+    __shared__ int   sh_seq[RG * 4], sh_rem[RG * 4];
+    __shared__ int   seq_k, rem_k;
+    __shared__ int   pages[kP4Keys];
+    __shared__ float scales[kP4Keys], coeffs[kSlots];
+
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int nr   = RG * rpt;                              /* rows of the block */
+    const int lr0  = (int)blockIdx.y * nr;                  /* its first row, local */
+    const int tb   = (int)blockIdx.x * kiter * kP4Keys;
+    const int tend = min(m.cols, tb + kiter * kP4Keys);
+
+    if (tid < nr) {
+        const int lr = lr0 + tid, sr = m.row0 + lr;
+        int s = -1;
+        if (lr < m.rows)
+            for (int i = 0; i < m.seqs; ++i)
+                if (sr >= cu[(long)i * m.cur] && sr < cu[(long)(i + 1) * m.cur]) {
+                    s = i;
+                    break;
+                }
+        const int p = (s >= 0) ? pos[(long)sr * m.pos_s] : -1;
+        sh_seq[tid] = (s >= 0 && p >= 0) ? s : -1;
+        sh_rem[tid] = (s >= 0 && p >= 0) ? max(0, p - m.window + 1) : 0;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int sq = -1, rm = 0;
+        for (int k = 0; k < nr; ++k) {
+            sq = max(sq, sh_seq[k]);
+            rm = max(rm, sh_rem[k]);
+        }
+        seq_k = sq;
+        rem_k = rm;
+    }
+    __syncthreads();
+
+    const int seq = seq_k, rem = rem_k;
+    if (seq < 0 || rem <= 0 || tb >= rem) {
+        for (int i = tb + tid; i < tend; i += kP4Threads)
+            for (int k = 0; k < nr; ++k)
+                if (lr0 + k < m.rows) out[(long)(lr0 + k) * m.op + i] = -INFINITY;
+        return;
+    }
+
+    /* A slot is live when its row is in the block, the row is causal here, and it is a head. */
+    for (int s = tid; s < kSlots; s += kP4Threads) {
+        const int tile = s >> 4, rr = (s & 15) >> 2, h = s & 3;
+        const int k    = tile * rpt + rr;
+        const bool ok = rr < rpt && k < nr && lr0 + k < m.rows && sh_seq[k] >= 0;
+        coeffs[s] = ok ? qs[(long)(lr0 + k) * m.qsr + (long)h * m.qsc] *
+                             gate[(long)(lr0 + k) * m.gr + (long)h * m.gc]
+                       : 0.0f;
+    }
+    for (int j = tid; j < kSlots * 32; j += kP4Threads) {
+        const int s = j >> 5, d = (j & 31) * 4;
+        const int tile = s >> 4, rr = (s & 15) >> 2, h = s & 3;
+        const int k    = tile * rpt + rr;
+        const bool ok = rr < rpt && k < nr && lr0 + k < m.rows && sh_seq[k] >= 0;
+        *(uint32_t*)(qa + s * 136 + d) =
+            ok ? bytes4(q + (long)(lr0 + k) * m.qr + (long)h * m.qh + d) : 0u;
+    }
+
+    for (int t0 = tb; t0 < tend; t0 += kP4Keys) {
+        if (t0 >= rem) {
+            for (int i = t0 + tid; i < tend; i += kP4Threads)
+                for (int k = 0; k < nr; ++k)
+                    if (lr0 + k < m.rows) out[(long)(lr0 + k) * m.op + i] = -INFINITY;
+            break;
+        }
+        if (t0 != tb) __syncthreads();   /* the previous tile is consumed */
+        for (int i = tid; i < kP4Keys; i += kP4Threads) {
+            const int tok = t0 + i;
+            int p = (tok < rem && tok < m.cols)
+                ? bt[(long)seq * m.btr + (long)(tok / m.bs) * m.btc]
+                : -1;
+            if (p < 0 || p >= m.pages) p = -1;
+            pages[i]  = p;
+            scales[i] = (p >= 0)
+                ? *(const float*)(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + 128)
+                : 0.0f;
+        }
+        __syncthreads();
+        for (int j = tid; j < kP4Keys * 32; j += kP4Threads) {
+            const int b = j >> 5, d = (j & 31) * 4;
+            const int p = pages[b];
+            const int tok = t0 + b;
+            *(uint32_t*)(kb + b * 136 + d) = (p >= 0)
+                ? bytes4(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + d)
+                : 0u;
+        }
+        __syncthreads();
+
+        r4d_fp8::f8v acc[RG];
+#pragma unroll
+        for (int tile = 0; tile < RG; ++tile) acc[tile] = r4d_fp8::acc_zero();
+#pragma unroll
+        for (int d = 0; d < 128; d += 16) {
+            const auto b = r4d_fp8::frag<128>(kb, wave * 16, d, lane);
+#pragma unroll
+            for (int tile = 0; tile < RG; ++tile)
+                acc[tile] = r4d_fp8::mma(r4d_fp8::frag<128>(qa, tile * 16, d, lane), b, acc[tile]);
+        }
+
+        /* Lane (g, col) holds rows 8g..8g+7 of each tile, i.e. query rows 2g and 2g+1, for key
+         * wave * 16 + col. Each query row sums its four heads in order, as the padded kernel does. */
+        const int g = lane >> 4, col = lane & 15;
+        const int i = wave * 16 + col, tok = t0 + i;
+        const int p = pages[i];
+        const float sc = scales[i];
+#pragma unroll
+        for (int tile = 0; tile < RG; ++tile)
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int rr = 2 * g + s, k = tile * rpt + rr;
+                if (rr >= rpt || k >= nr || lr0 + k >= m.rows || tok >= m.cols) continue;
+                float val = 0.0f;
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    const int j = s * 4 + h;
+                    val += fmaxf(acc[tile][j], 0.0f) * coeffs[tile * 16 + g * 8 + j];
+                }
+                out[(long)(lr0 + k) * m.op + tok] =
+                    (p >= 0 && tok < sh_rem[k]) ? val * sc * m.norm : -INFINITY;
+            }
     }
 }
 
@@ -430,6 +590,199 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
     }
 
     const uint32_t total_out = sh_out;
+    for (int i = t + (int)total_out; i < topk + win; i += kSelThreads) ou[i] = -1;
+    if (t == 0) length[(long)m * len_s] = (int32_t)total_out;
+}
+
+/* ====================================================================== dsa_token_select, batched */
+
+/* The selection of dsa_token_select_kernel, slot for slot: the same keys, the same four radix
+ * passes, a tie at the threshold keeps the lower token, and the slots are the hi tokens ascending,
+ * then the tie tokens ascending, then the window. The difference is in the walks over the keys: a
+ * thread takes kSel2U keys per step with all their loads in flight, and the compaction scans a
+ * batch of kSel2U * 256 keys with two barriers instead of about five per 256. */
+constexpr int kSel2U = 16;
+
+__global__ __launch_bounds__(kSelThreads) void dsa_token_select_batched_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt,
+    const int32_t* __restrict__ pos, const int32_t* __restrict__ cu,
+    int32_t* __restrict__ slots, int32_t* __restrict__ length,
+    int nb, int bs, int topk, int win, int nseq, int s_cols,
+    long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s, int cap) {
+    __shared__ uint32_t hist[kSelBins];
+    __shared__ uint32_t suf[kSelBins];
+    __shared__ uint32_t wsum[kSelWaves];
+    __shared__ uint32_t cnt_h[kSel2U * kSelWaves], cnt_e[kSel2U * kSelWaves];
+    __shared__ uint32_t sh_T, sh_need;
+    __shared__ int      sh_seq;
+    extern __shared__ uint32_t sh_key[];
+
+    const int m    = (int)blockIdx.x;
+    const int t    = (int)threadIdx.x;
+    const int lane = t & 31;
+    const int wave = t >> 5;
+
+    if (t == 0) sh_seq = -1;
+    __syncthreads();
+    for (int i = t; i < nseq; i += kSelThreads)
+        if (m >= cu[(long)i * cu_s] && m < cu[(long)(i + 1) * cu_s]) sh_seq = i;
+    __syncthreads();
+
+    const int seq = sh_seq;
+    const int p   = (seq >= 0) ? pos[(long)m * pos_s] : -1;
+    int32_t* ou   = slots + (size_t)m * o_ld;
+
+    if (seq < 0 || p < 0) {
+        for (int i = t; i < topk + win; i += kSelThreads) ou[i] = -1;
+        if (t == 0) length[(long)m * len_s] = 0;
+        return;
+    }
+
+    const int max_tok = nb * bs;
+    const int win_lo  = max(0, p - win + 1);
+    const int win_hi  = min(p + 1, max_tok);
+    const int sc_lim  = scores ? min(s_cols, max_tok) : max_tok;
+    const int rem_end = min(win_lo, sc_lim);
+
+    const float*   sc = scores ? (scores + (size_t)m * s_ld) : nullptr;
+    const int32_t* tb = bt + (size_t)seq * bt_rs;
+
+    auto slot_at = [&](int tok) -> int32_t {
+        const int32_t pg = tb[(long)(tok / bs) * bt_cs];
+        return (pg >= 0) ? (int32_t)(pg * bs + (tok % bs)) : -1;
+    };
+    auto key_at = [&](int tok) -> uint32_t {
+        return dsa_keyof(sc ? sc[tok] : 0.0f, slot_at(tok));
+    };
+
+    const bool cached = (cap > 0 && rem_end <= cap);
+    if (cached) {
+        for (int b0 = 0; b0 < rem_end; b0 += kSelThreads) {
+            const int b = b0 + t;
+            if (b < rem_end) sh_key[b] = key_at(b);
+        }
+        __syncthreads();
+    }
+
+    uint32_t T = 0, need = 0;
+    if (rem_end > topk) {
+        uint32_t fixed = 0, want = (uint32_t)topk;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            for (int i = t; i < kSelBins; i += kSelThreads) hist[i] = 0;
+            __syncthreads();
+            const uint32_t mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
+            for (int b0 = t; b0 < rem_end; b0 += kSelThreads * kSel2U) {
+                uint32_t kk[kSel2U];
+#pragma unroll
+                for (int u = 0; u < kSel2U; ++u) {
+                    const int b = b0 + u * kSelThreads;
+                    kk[u] = (b < rem_end) ? (cached ? sh_key[b] : key_at(b)) : 0u;
+                }
+#pragma unroll
+                for (int u = 0; u < kSel2U; ++u)
+                    if (kk[u] != 0u && (kk[u] & mask) == (fixed & mask))
+                        atomicAdd(&hist[(kk[u] >> shift) & 255u], 1u);
+            }
+            __syncthreads();
+            sel_bin_suffix(hist, suf, wsum);
+            if (t == 0) { sh_T = fixed; sh_need = want - suf[0]; }
+            __syncthreads();
+            {
+                const uint32_t after = (t + 1 < kSelBins) ? suf[t + 1] : 0u;
+                if (suf[t] >= want && after < want) {
+                    sh_T    = fixed | ((uint32_t)t << shift);
+                    sh_need = want - after;
+                }
+            }
+            __syncthreads();
+            const bool every = (shift == 24) && (suf[0] <= want);
+            fixed = every ? 0u : sh_T;
+            want  = sh_need;
+            if (every) break;
+        }
+        T    = fixed;
+        need = want;
+    }
+
+    /* Batches of kSel2U * 256 keys in token order. Within a batch the position of an item is the
+     * count before its (step, wave) pair plus its lanes below, so the order stays token order. */
+    uint32_t n_h = 0, n_e = 0;
+    for (int b0 = 0; b0 < rem_end; b0 += kSelThreads * kSel2U) {
+        uint32_t kk[kSel2U];
+#pragma unroll
+        for (int u = 0; u < kSel2U; ++u) {
+            const int b = b0 + u * kSelThreads + t;
+            kk[u] = (b < rem_end) ? (cached ? sh_key[b] : key_at(b)) : 0u;
+        }
+        unsigned long long mh[kSel2U], me[kSel2U];
+#pragma unroll
+        for (int u = 0; u < kSel2U; ++u) {
+            const bool hi = (kk[u] != 0u) && (rem_end <= topk || kk[u] > T);
+            const bool eq = (kk[u] != 0u) && (rem_end > topk) && (kk[u] == T);
+            mh[u] = __ballot(hi);
+            me[u] = __ballot(eq);
+            if (lane == 0) {
+                cnt_h[u * kSelWaves + wave] = (uint32_t)__popcll(mh[u]);
+                cnt_e[u * kSelWaves + wave] = (uint32_t)__popcll(me[u]);
+            }
+        }
+        __syncthreads();
+        uint32_t run_h = n_h, run_e = n_e;
+#pragma unroll
+        for (int u = 0; u < kSel2U; ++u) {
+            uint32_t off_h = 0, off_e = 0, tot_h = 0, tot_e = 0;
+            for (int w = 0; w < kSelWaves; ++w) {
+                const uint32_t ch = cnt_h[u * kSelWaves + w], ce = cnt_e[u * kSelWaves + w];
+                if (w < wave) { off_h += ch; off_e += ce; }
+                tot_h += ch;
+                tot_e += ce;
+            }
+            const unsigned long long below = (1ull << lane) - 1ull;
+            const uint32_t rh = off_h + (uint32_t)__popcll(mh[u] & below);
+            const uint32_t re = off_e + (uint32_t)__popcll(me[u] & below);
+            const int b = b0 + u * kSelThreads + t;
+            const bool hi = (kk[u] != 0u) && (rem_end <= topk || kk[u] > T);
+            const bool eq = (kk[u] != 0u) && (rem_end > topk) && (kk[u] == T);
+            if (hi && run_h + rh < (uint32_t)topk) ou[run_h + rh] = slot_at(b);
+            if (eq && run_e + re < need)
+                ou[(uint32_t)topk - need + run_e + re] = slot_at(b);
+            run_h += tot_h;
+            run_e += tot_e;
+        }
+        n_h = run_h;
+        n_e = run_e;
+        __syncthreads();
+    }
+
+    if (t == 0) sh_T = n_h;
+    __syncthreads();
+    uint32_t hi_out = sh_T;
+    if (t == 0) {
+        if (rem_end > topk && T != 0u) hi_out = (uint32_t)topk;
+        sh_T = hi_out;
+    }
+    __syncthreads();
+    const uint32_t sh_out0 = sh_T;
+
+    /* The window: as dsa_token_select_kernel, appended after the selected slots. */
+    uint32_t wbase = sh_out0;
+    for (int b0 = win_lo; b0 < win_hi; b0 += kSelThreads) {
+        const int b = b0 + t;
+        int32_t sl = -1;
+        if (b < win_hi) sl = slot_at(b);
+        const bool valid = (b < win_hi) && (sl >= 0);
+        const unsigned long long mv = __ballot(valid);
+        const uint32_t rv = (uint32_t)__popcll(mv & ((1ull << lane) - 1ull));
+        if (lane == 0) wsum[wave] = (uint32_t)__popcll(mv);
+        __syncthreads();
+        uint32_t before_v = 0, tot_v = 0;
+        sel_counts_before(wsum, lane, wave, &before_v, &tot_v);
+        if (valid) ou[wbase + before_v + rv] = sl;
+        __syncthreads();
+        wbase += tot_v;
+    }
+
+    const uint32_t total_out = wbase;
     for (int i = t + (int)total_out; i < topk + win; i += kSelThreads) ou[i] = -1;
     if (t == 0) length[(long)m * len_s] = (int32_t)total_out;
 }
@@ -709,7 +1062,7 @@ extern "C" int r4d_rad_dsa_index_store(const RadArgs* a, RadStream s) {
                     (long)cache->stride[0], (long)cache->stride[2]);
 }
 
-extern "C" int r4d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
+static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
     if (!a || !a->t || a->n_t < 8) return R4D_NO(RAD_E_INVAL);
     RadTensor q = a->t[0], qs = a->t[1], gate = a->t[2];
     const RadTensor &cache = a->t[3], &bt = a->t[4], &pos = a->t[5],
@@ -741,10 +1094,17 @@ extern "C" int r4d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
         qs.shape[1] = h;
         qs.stride[1] = qs.stride[0];
         qs.stride[0] *= h;
+    } else if (h > 0 && q.rank == 2 && q.shape[1] == h * n && q.stride[1] == 1 &&
+               qs.rank == 2 && qs.shape[1] == h && gate.rank == 2 && gate.shape[1] == h) {
+        q.rank = 3;
+        q.shape[2] = n;
+        q.shape[1] = h;
+        q.stride[2] = 1;
+        q.stride[1] = n;
     }
 
-    if (M_t < 1 || M_b < 1 || M_p < 1 || M_p > 65535 || n != 128 ||
-        (h != 16 && h != 32 && h != 48 && h != 64) || win < 0 || bs < 1 || seqs_p < 1)
+    if (M_t < 1 || M_b < 1 || M_p < 1 || M_p > 65535 || n != 128 || h < 1 || h > 64 || win < 0 ||
+        bs < 1 || seqs_p < 1)
         return R4D_NO(RAD_E_SHAPE);
     if (!is_f8e4m3(&q) || !is_f32(&qs) || !is_f32(&gate) || !is_u8(&cache) ||
         !is_i32(&bt) || !is_i32(&pos) || !is_i32(&cu) || !is_f32(&out))
@@ -797,7 +1157,7 @@ extern "C" int r4d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
         (long)gate.stride[0], (long)gate.stride[1], (long)cache.stride[0], (long)cache.stride[2],
         (long)bt.stride[0], (long)bt.stride[1], (long)cu.stride[0], (long)pos.stride[0],
         (long)out.stride[0], (int)rows, (int)out.shape[1], (int)bt.shape[0], (int)cache.shape[0],
-        (int)bs, (int)win, (int)row0, norm, 1
+        (int)bs, (int)win, (int)row0, norm, (int)h, 1
     };
     /* A prefill chunk: 16 tiles a block, so the row's queries are staged once a 512 keys. */
     if (rows >= 64) m.kiter = 16;
@@ -809,6 +1169,33 @@ extern "C" int r4d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
                                 (int)cu.shape[0], (int)row0);
         if (rc != RAD_OK) return rc;
     }
+
+#define DSA_SCORE4_LAUNCH(RR)                                                                    \
+    R4D_EMIT(s, (dsa_token_score4_kernel<RR>), dim3(gx, gy_u), dim3(kP4Threads), 0,               \
+             (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,             \
+             (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,      \
+             (const int32_t*)cu.data, (float*)out.data, m, rpt, kiter)
+    if (packed) {
+        if (h != 4) return R4D_NO(RAD_E_SHAPE);
+        /* One sequence: a block's rows share a key tile, four rows a query tile. Several
+         * sequences: one row a block, its tile holding that row alone. */
+        const int rpt   = m.seqs == 1 ? 4 : 1;
+        const long tiles = (rows + rpt - 1) / rpt;
+        const int rg    = rpt == 1 ? 1 : tiles >= 8 ? 8 : tiles >= 4 ? 4 : tiles >= 2 ? 2 : 1;
+        /* Few rows (decode) at a short context: walk fewer key tiles a block, so the grid still
+         * fills the device (about 512 blocks) instead of one long block per row. */
+        const long nt    = (m.cols + kP4Keys - 1) / kP4Keys;
+        const long gy    = (rows + rg * rpt - 1) / (rg * rpt);
+        const long want  = std::max(1L, 512L / gy);
+        const int kiter  = (int)std::min<long>(kP4Iter, std::max(1L, (nt + want - 1) / want));
+        const unsigned gx = (unsigned)((nt + kiter - 1) / kiter);
+        const unsigned gy_u = (unsigned)gy;
+        if (rg == 8) return DSA_SCORE4_LAUNCH(8);
+        if (rg == 4) return DSA_SCORE4_LAUNCH(4);
+        if (rg == 2) return DSA_SCORE4_LAUNCH(2);
+        return DSA_SCORE4_LAUNCH(1);
+    }
+#undef DSA_SCORE4_LAUNCH
 
 #define TOKEN_SCORE_LAUNCH(HH, TT)                                                               \
     R4D_EMIT(s, (dsa_token_score_kernel<HH, TT>),                                                \
@@ -823,15 +1210,325 @@ extern "C" int r4d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
         return TOKEN_SCORE_LAUNCH(HH, 2);                                                        \
     } while (0)
 
-    if (h == 16) TOKEN_SCORE_TILES(16);
-    if (h == 32) TOKEN_SCORE_TILES(32);
-    if (h == 48) TOKEN_SCORE_TILES(48);
+    if (h <= 16) TOKEN_SCORE_TILES(16);
+    if (h <= 32) TOKEN_SCORE_TILES(32);
+    if (h <= 48) TOKEN_SCORE_TILES(48);
     TOKEN_SCORE_TILES(64);
 #undef TOKEN_SCORE_TILES
 #undef TOKEN_SCORE_LAUNCH
 }
 
-extern "C" int r4d_rad_dsa_token_select(const RadArgs* a, RadStream s) {
+extern "C" int r4d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
+    return token_score_impl(a, s, false);
+}
+
+extern "C" int r4d_rad_dsa_token_score_h4(const RadArgs* a, RadStream s) {
+    return token_score_impl(a, s, true);
+}
+
+/* ====================================================================== dsa_token_select, split */
+
+/* The selection of dsa_token_select_batched_kernel with one row over many blocks. A row's keys
+ * are cut into chunks of kSpChunk; a block owns one chunk, so a 1M-key row fills the device. The
+ * threshold comes from four 8-bit radix passes: each pass writes one histogram per chunk, one
+ * block picks the bin that holds the topk-th key, and the next pass narrows to it. Then one pass
+ * counts the hi and tie keys per chunk, a scan gives each chunk its offsets, and one pass writes
+ * the slots. Same tie rule and slot order as the single-block kernel; everything is in order of
+ * token, so the result is deterministic. Scratch per row: the state, the chunk histograms, and
+ * the chunk counts. */
+constexpr int kSpThreads = 256;
+constexpr int kSpChunk   = 4096;
+constexpr int kSpItems   = kSpChunk / kSpThreads;   /* keys a thread takes in a chunk */
+constexpr int kSpState   = 8;                       /* seq, rem_end, fixed, want, -, -, done, n_hi */
+
+static inline long sp_stride(long cmax) { return kSpState + 256 * cmax + 2 * cmax; }
+static inline long sp_cmax(long nb, long bs) { return (nb * bs + kSpChunk - 1) / kSpChunk; }
+/* The split pipeline pays off for decode-sized batches over long rows. Measured on prefill
+ * chunks (M = 2048, run in groups of kSpGroup rows) it is about 1.5x slower than the batched
+ * single-block kernel, so those keep the batched kernel. */
+constexpr int kSpGroup = 64;   /* rows per split group: scratch is per group, not per batch */
+static inline bool sel_split(long M, long nb, long bs, long win) {
+    return win == 0 && M <= 64 && sp_cmax(nb, bs) >= 4;
+}
+
+__device__ __forceinline__ uint32_t sp_key(const float* sc, const int32_t* tb, int bs, long bt_cs,
+                                           int tok) {
+    const int32_t pg = tb[(long)(tok / bs) * bt_cs];
+    const int32_t slot = (pg >= 0) ? (int32_t)(pg * bs + (tok % bs)) : -1;
+    return dsa_keyof(sc ? sc[tok] : 0.0f, slot);
+}
+
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_init_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, uint32_t* __restrict__ ws, long stride,
+    int nb, int bs, int topk, int win, int nseq, int s_cols, long pos_s, long cu_s, int row0) {
+    const int m  = (int)blockIdx.x;   /* row within the group; cu and pos use the batch row */
+    const int mg = m + row0;
+    if (threadIdx.x != 0) return;
+    uint32_t* st = ws + (long)m * stride;
+    int seq = -1;
+    for (int i = 0; i < nseq; ++i)
+        if (mg >= cu[(long)i * cu_s] && mg < cu[(long)(i + 1) * cu_s]) seq = i;
+    const int p = (seq >= 0) ? pos[(long)mg * pos_s] : -1;
+    int rem = 0;
+    if (seq >= 0 && p >= 0) {
+        const int max_tok = nb * bs;
+        const int win_lo  = max(0, p - win + 1);
+        const int sc_lim  = scores ? min(s_cols, max_tok) : max_tok;
+        rem = min(win_lo, sc_lim);
+    }
+    st[0] = (uint32_t)seq;
+    st[1] = (uint32_t)rem;
+    st[2] = 0u;
+    st[3] = (uint32_t)topk;
+    st[6] = (rem <= topk) ? 1u : 0u;   /* no threshold needed: every nonzero key is hi */
+    st[7] = 0u;
+}
+
+/* Pass `sh` of the radix: this chunk's histogram of the digit, over the keys that match the
+ * threshold prefix found so far. */
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_hist_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt, uint32_t* __restrict__ ws,
+    long stride, long cmax, int bs, long bt_rs, long bt_cs, long s_ld, int sh) {
+    __shared__ uint32_t h[256];
+    const int c = (int)blockIdx.x, m = (int)blockIdx.y, t = (int)threadIdx.x;
+    uint32_t* st = ws + (long)m * stride;
+    const int rem = (int)st[1];
+    if (st[6] || c * kSpChunk >= rem) return;
+    const int seq = (int)st[0];
+    const uint32_t fixed = st[2];
+    const uint32_t mask  = (sh == 24) ? 0u : (0xFFFFFFFFu << (sh + 8));
+    const float* sc = scores ? scores + (long)m * s_ld : nullptr;
+    const int32_t* tb = bt + (long)seq * bt_rs;
+    const int b_lo = c * kSpChunk, b_hi = min(rem, b_lo + kSpChunk);
+
+    h[t] = 0u;
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < kSpItems; ++u) {
+        const int b = b_lo + u * kSpThreads + t;
+        if (b < b_hi) {
+            const uint32_t k = sp_key(sc, tb, bs, bt_cs, b);
+            if (k != 0u && (k & mask) == (fixed & mask)) atomicAdd(&h[(k >> sh) & 255u], 1u);
+        }
+    }
+    __syncthreads();
+    ws[(long)m * stride + kSpState + (long)c * 256 + t] = h[t];
+}
+
+/* The bin of pass `sh` that holds the topk-th key, from the chunk histograms. */
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_choose_kernel(
+    uint32_t* __restrict__ ws, long stride, int sh) {
+    __shared__ uint32_t tot[256], suf[256], wsum[kSelWaves];
+    const int m = (int)blockIdx.x, t = (int)threadIdx.x;
+    uint32_t* st = ws + (long)m * stride;
+    const bool done = st[6] != 0u;   /* uniform across the block */
+    if (done) return;
+    const int nch = ((int)st[1] + kSpChunk - 1) / kSpChunk;
+    uint32_t s = 0;
+    for (int c = 0; c < nch; ++c) s += ws[(long)m * stride + kSpState + (long)c * 256 + t];
+    tot[t] = s;
+    __syncthreads();
+    sel_bin_suffix(tot, suf, wsum);
+    const uint32_t want = st[3], fixed = st[2];
+    if (sh == 24 && suf[0] <= want) {   /* every nonzero key is taken */
+        if (t == 0) { st[2] = 0u; st[6] = 1u; }
+        return;
+    }
+    const uint32_t after = (t + 1 < 256) ? suf[t + 1] : 0u;
+    if (suf[t] >= want && after < want) {
+        st[2] = fixed | ((uint32_t)t << sh);
+        st[3] = want - after;
+    }
+}
+
+/* Hi and tie counts per chunk. */
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_cnt_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt, uint32_t* __restrict__ ws,
+    long stride, long cmax, int topk, int bs, long bt_rs, long bt_cs, long s_ld) {
+    __shared__ uint32_t ch_h, ch_e;
+    const int c = (int)blockIdx.x, m = (int)blockIdx.y, t = (int)threadIdx.x;
+    uint32_t* st = ws + (long)m * stride;
+    uint32_t* cnt_h = st + kSpState + 256 * cmax;
+    uint32_t* cnt_e = cnt_h + cmax;
+    const int rem = (int)st[1];
+    if (c * kSpChunk >= rem) {
+        if (t == 0) { cnt_h[c] = 0u; cnt_e[c] = 0u; }
+        return;
+    }
+    const int seq = (int)st[0];
+    const uint32_t T = st[2];
+    const float* sc = scores ? scores + (long)m * s_ld : nullptr;
+    const int32_t* tb = bt + (long)seq * bt_rs;
+    const int b_lo = c * kSpChunk, b_hi = min(rem, b_lo + kSpChunk);
+    const bool all = rem <= topk;
+    if (t == 0) { ch_h = 0u; ch_e = 0u; }
+    __syncthreads();
+    uint32_t lh = 0, le = 0;
+#pragma unroll
+    for (int u = 0; u < kSpItems; ++u) {
+        const int b = b_lo + u * kSpThreads + t;
+        if (b < b_hi) {
+            const uint32_t k = sp_key(sc, tb, bs, bt_cs, b);
+            lh += (k != 0u && (all || k > T)) ? 1u : 0u;
+            le += (k != 0u && !all && k == T) ? 1u : 0u;
+        }
+    }
+    atomicAdd(&ch_h, lh);
+    atomicAdd(&ch_e, le);
+    __syncthreads();
+    if (t == 0) { cnt_h[c] = ch_h; cnt_e[c] = ch_e; }
+}
+
+/* Exclusive scan of the chunk counts (one thread, cmax entries); n_hi is the row's hi total. */
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_scan_kernel(
+    uint32_t* __restrict__ ws, long stride, long cmax) {
+    const int m = (int)blockIdx.x;
+    if (threadIdx.x != 0) return;
+    uint32_t* st = ws + (long)m * stride;
+    uint32_t* cnt_h = st + kSpState + 256 * cmax;
+    uint32_t* cnt_e = cnt_h + cmax;
+    uint32_t ah = 0, ae = 0;
+    for (long c = 0; c < cmax; ++c) {
+        const uint32_t h = cnt_h[c], e = cnt_e[c];
+        cnt_h[c] = ah;
+        cnt_e[c] = ae;
+        ah += h;
+        ae += e;
+    }
+    st[7] = ah;
+}
+
+/* Slots: the chunk's hi keys at its offset, its tie keys at the offset within the tie group. */
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_write_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt, uint32_t* __restrict__ ws,
+    long stride, long cmax, int topk, int bs, long bt_rs, long bt_cs, long s_ld,
+    int32_t* __restrict__ slots, long o_ld) {
+    __shared__ uint32_t wh[kSpItems * kSelWaves], we[kSpItems * kSelWaves];
+    const int c = (int)blockIdx.x, m = (int)blockIdx.y, t = (int)threadIdx.x;
+    const int lane = t & 31, wave = t >> 5;
+    uint32_t* st = ws + (long)m * stride;
+    const int rem = (int)st[1];
+    if (c * kSpChunk >= rem) return;
+    uint32_t* cnt_h = st + kSpState + 256 * cmax;
+    uint32_t* cnt_e = cnt_h + cmax;
+    const int seq = (int)st[0];
+    const uint32_t T = st[2], need = st[3];
+    const bool all = rem <= topk;
+    const float* sc = scores ? scores + (long)m * s_ld : nullptr;
+    const int32_t* tb = bt + (long)seq * bt_rs;
+    const int32_t* ptb = tb;
+    int32_t* ou = slots + (long)m * o_ld;
+    const int b_lo = c * kSpChunk, b_hi = min(rem, b_lo + kSpChunk);
+
+    unsigned long long mh[kSpItems], me[kSpItems];
+#pragma unroll
+    for (int u = 0; u < kSpItems; ++u) {
+        const int b = b_lo + u * kSpThreads + t;
+        uint32_t k = 0u;
+        if (b < b_hi) k = sp_key(sc, ptb, bs, bt_cs, b);
+        const bool hi = (k != 0u) && (all || k > T);
+        const bool eq = (k != 0u) && !all && (k == T);
+        mh[u] = __ballot(hi);
+        me[u] = __ballot(eq);
+        if (lane == 0) {
+            wh[u * kSelWaves + wave] = (uint32_t)__popcll(mh[u]);
+            we[u * kSelWaves + wave] = (uint32_t)__popcll(me[u]);
+        }
+    }
+    __syncthreads();
+    uint32_t run_h = cnt_h[c], run_e = cnt_e[c];
+    const unsigned long long below = (1ull << lane) - 1ull;
+#pragma unroll
+    for (int u = 0; u < kSpItems; ++u) {
+        uint32_t off_h = 0, off_e = 0, tot_h = 0, tot_e = 0;
+        for (int w = 0; w < kSelWaves; ++w) {
+            const uint32_t ch = wh[u * kSelWaves + w], ce = we[u * kSelWaves + w];
+            if (w < wave) { off_h += ch; off_e += ce; }
+            tot_h += ch;
+            tot_e += ce;
+        }
+        const int b = b_lo + u * kSpThreads + t;
+        if (b < b_hi) {
+            const bool hi = (mh[u] >> lane) & 1ull;
+            const bool eq = (me[u] >> lane) & 1ull;
+            const uint32_t rh = run_h + off_h + (uint32_t)__popcll(mh[u] & below);
+            const uint32_t re = run_e + off_e + (uint32_t)__popcll(me[u] & below);
+            if (hi && rh < (uint32_t)topk) {
+                const int32_t pg = ptb[(long)(b / bs) * bt_cs];
+                ou[rh] = (pg >= 0) ? (int32_t)(pg * bs + (b % bs)) : -1;
+            }
+            if (eq && re < need) {
+                const int32_t pg = ptb[(long)(b / bs) * bt_cs];
+                ou[(uint32_t)topk - need + re] = (pg >= 0) ? (int32_t)(pg * bs + (b % bs)) : -1;
+            }
+        }
+        run_h += tot_h;
+        run_e += tot_e;
+    }
+}
+
+/* The output tail: the slots beyond the selected count are -1, and the length is written. */
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_fin_kernel(
+    uint32_t* __restrict__ ws, long stride, long cmax, int topk, int32_t* __restrict__ slots,
+    int32_t* __restrict__ length, long o_ld, long len_s) {
+    const int m = (int)blockIdx.x, t = (int)threadIdx.x;
+    uint32_t* st = ws + (long)m * stride;
+    const int rem = (int)st[1];
+    const uint32_t T = st[2];
+    const uint32_t total = (rem > topk && T != 0u) ? (uint32_t)topk : st[7];
+    int32_t* ou = slots + (long)m * o_ld;
+    for (int i = (int)total + t; i < topk; i += kSpThreads) ou[i] = -1;
+    if (t == 0) length[(long)m * len_s] = (int32_t)total;
+}
+
+/* The split pipeline (dsa_sel_*_kernel) for one batch of rows; see the kernels above. */
+static int select_split_launch(const RadArgs* a, RadStream s, const float* scores,
+                               const int32_t* bt, const int32_t* pos, const int32_t* cu,
+                               int32_t* slots, int32_t* length, int nb, int bs, int topk, int win,
+                               int nseq, int s_cols, long s_ld, long bt_rs, long bt_cs, long o_ld,
+                               long pos_s, long cu_s, long len_s, long M, int row0) {
+    const long cmax   = sp_cmax(nb, bs);
+    const long stride = sp_stride(cmax);
+    uint32_t* ws      = (uint32_t*)a->scratch;
+    int rc = R4D_EMIT(s, dsa_sel_init_kernel, dim3((unsigned)M), dim3(kSpThreads), 0, scores,
+                      pos, cu, ws, stride, nb, bs, topk, win, nseq, s_cols, pos_s, cu_s, row0);
+    if (rc != RAD_OK) return rc;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        rc = R4D_EMIT(s, dsa_sel_hist_kernel, dim3((unsigned)cmax, (unsigned)M), dim3(kSpThreads),
+                      0, scores, bt, ws, stride, cmax, bs, bt_rs, bt_cs, s_ld, sh);
+        if (rc != RAD_OK) return rc;
+        rc = R4D_EMIT(s, dsa_sel_choose_kernel, dim3((unsigned)M), dim3(kSpThreads), 0, ws, stride,
+                      sh);
+        if (rc != RAD_OK) return rc;
+    }
+    rc = R4D_EMIT(s, dsa_sel_cnt_kernel, dim3((unsigned)cmax, (unsigned)M), dim3(kSpThreads), 0,
+                  scores, bt, ws, stride, cmax, topk, bs, bt_rs, bt_cs, s_ld);
+    if (rc != RAD_OK) return rc;
+    rc = R4D_EMIT(s, dsa_sel_scan_kernel, dim3((unsigned)M), dim3(kSpThreads), 0, ws, stride, cmax);
+    if (rc != RAD_OK) return rc;
+    rc = R4D_EMIT(s, dsa_sel_write_kernel, dim3((unsigned)cmax, (unsigned)M), dim3(kSpThreads), 0,
+                  scores, bt, ws, stride, cmax, topk, bs, bt_rs, bt_cs, s_ld, slots, o_ld);
+    if (rc != RAD_OK) return rc;
+    return R4D_EMIT(s, dsa_sel_fin_kernel, dim3((unsigned)M), dim3(kSpThreads), 0, ws, stride,
+                    cmax, topk, slots, length, o_ld, len_s);
+}
+
+/* The engine sizes scratch from the op's params alone (no tensors), so this is sized for the
+ * largest table the split serves: kSpMaxChunks chunks, 1M tokens. The launch takes the split only
+ * when the scratch it got covers the table's own chunk count; a longer table takes the batched
+ * kernel. It is sized once a band, at the band's upper bound M (core/plugin/bands.cpp), and this
+ * row cuts no band at 64: a plugin whose score plane holds more than 64 rows (NemoChonk's 128 at
+ * max_ctx 262144) resolves one band reaching past 64, and its decode launches must still find the
+ * split's scratch. So the size is for min(M, 64) rows, the most a split launch serves (sel_split). */
+constexpr long kSpMaxChunks = (1l << 20) / kSpChunk;
+extern "C" int64_t r4d_rad_dsa_token_select_nemo_scratch(const RadArgs* a) {
+    const long M = (long)r4d_geti_or(a, "M", 0);
+    if (M < 1) return 0;
+    return (int64_t)std::min(M, (long)kSpGroup) * sp_stride(kSpMaxChunks) * 4;
+}
+
+static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
     if (!a || !a->t || a->n_t < 6) return R4D_NO(RAD_E_INVAL);
     const RadTensor* scores = r4d_opt(a, 0);
     const RadTensor* bt     = r4d_opt(a, 1);
@@ -875,7 +1572,26 @@ extern "C" int r4d_rad_dsa_token_select(const RadArgs* a, RadStream s) {
     int cap = (M <= kSelMaxM) ? select_lds_cap() : 0;
     if ((long)cap > sc_lim) cap = (int)sc_lim;
 
-    return R4D_EMIT(s, dsa_token_select_kernel, dim3((unsigned)M), dim3(kSelThreads),
+    /* NemoChonk with scratch: the row over many blocks; without, the single-block kernel */
+    if (batched && sel_split(M, (long)bt->shape[1], bs, win) && a->scratch &&
+        a->scratch_bytes >= M * sp_stride(sp_cmax((long)bt->shape[1], bs)) * 4) {
+        for (long g0 = 0; g0 < M; g0 += kSpGroup) {
+            const long gm = std::min(M - g0, (long)kSpGroup);
+            const int rc = select_split_launch(
+                a, s, scores ? (const float*)scores->data + g0 * (long)scores->stride[0] : nullptr,
+                (const int32_t*)bt->data, (const int32_t*)pos->data, (const int32_t*)cu->data,
+                (int32_t*)slots->data + g0 * (long)slots->stride[0],
+                (int32_t*)length->data + g0 * (long)length->stride[0], (int)bt->shape[1], (int)bs,
+                (int)topk, (int)win, (int)bt->shape[0], scores ? (int)scores->shape[1] : 0,
+                scores ? (long)scores->stride[0] : 0l, (long)bt->stride[0], (long)bt->stride[1],
+                (long)slots->stride[0], (long)pos->stride[0], (long)cu->stride[0],
+                (long)length->stride[0], gm, (int)g0);
+            if (rc != RAD_OK) return rc;
+        }
+        return RAD_OK;
+    }
+    const auto kern = batched ? dsa_token_select_batched_kernel : dsa_token_select_kernel;
+    return R4D_EMIT(s, kern, dim3((unsigned)M), dim3(kSelThreads),
                     (size_t)cap * sizeof(uint32_t),
                     scores ? (const float*)scores->data : nullptr,
                     (const int32_t*)bt->data, (const int32_t*)pos->data,
@@ -885,6 +1601,14 @@ extern "C" int r4d_rad_dsa_token_select(const RadArgs* a, RadStream s) {
                     scores ? (long)scores->stride[0] : 0l,
                     (long)bt->stride[0], (long)bt->stride[1], (long)slots->stride[0],
                     (long)pos->stride[0], (long)cu->stride[0], (long)length->stride[0], cap);
+}
+
+extern "C" int r4d_rad_dsa_token_select(const RadArgs* a, RadStream s) {
+    return token_select_impl(a, s, false);
+}
+
+extern "C" int r4d_rad_dsa_token_select_nemo(const RadArgs* a, RadStream s) {
+    return token_select_impl(a, s, true);
 }
 
 extern "C" int64_t r4d_rad_mla_attn_sparse_scratch(const RadArgs* a) {

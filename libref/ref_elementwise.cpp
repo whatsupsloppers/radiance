@@ -1386,6 +1386,103 @@ static int gather_scatter_rows(const RadArgs* a, bool scatter) {
 
 int ref_gather_rows(const RadArgs* a, RadStream) { return gather_scatter_rows(a, false); }
 int ref_scatter_rows(const RadArgs* a, RadStream) { return gather_scatter_rows(a, true); }
+/* ------------------------------------------------------------------ clamped_relu2 */
+/* y = relu(scale * tanh(x / scale))^2, each element in f32 and rounded once to y's dtype. */
+int ref_clamped_relu2(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *Y = &a->t[1];
+    const int64_t n = p_int(a, "n", numel(Y));
+    const float scale = p_f32(a, "scale", 0.0f);
+    if (n <= 0) return RAD_E_SHAPE;
+    if (!(scale >= 0.0f) || !std::isfinite(scale)) return RAD_E_INVAL;
+    const int64_t rows = rows_of(Y, n);
+    if (rows <= 0 || numel(X) < rows * n) return RAD_E_SHAPE;
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t xb = rowoff(X, r, n), yb = rowoff(Y, r, n);
+        const int64_t xs = laststride(X), ys = laststride(Y);
+        for (int64_t i = 0; i < n; ++i) {
+            float v = ldt(X, xb + i * xs);
+            if (scale > 0.0f) v = scale * ref_tanh(v / scale);
+            v = v > 0.0f ? v : 0.0f;
+            stt(Y, yb + i * ys, v * v);
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ wide residual */
+/* Offset of [r, s, i] in a stream plane laid out [M, hc, n] (rank 3) or flattened
+ * [M, hc * n] (rank 2), honouring its row pitch. */
+static inline int64_t wide_off(const RadTensor* t, int64_t r, int64_t s, int64_t i,
+                               int64_t n, int64_t hc) {
+    if (t->rank >= 3) {
+        const uint32_t k = t->rank;
+        return r * t->stride[k - 3] + s * t->stride[k - 2] + i * t->stride[k - 1];
+    }
+    if (t->rank == 2) return r * t->stride[0] + (s * n + i) * t->stride[1];
+    return (r * hc + s) * n + i;
+}
+
+int ref_wide_read(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *H = &a->t[0], *W = &a->t[1], *X = &a->t[2];
+    const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
+    if (n <= 0 || hc < 1 || numel(W) < hc) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(X, n);
+    if (rows <= 0 || numel(H) < rows * hc * n) return RAD_E_SHAPE;
+    float factor[64];
+    if (hc > 64) return RAD_E_UNSUPPORTED;
+    const int64_t ws = W->rank >= 2 ? W->stride[W->rank - 1] : 1;
+    for (int64_t s = 0; s < hc; ++s)
+        factor[s] = round_dt(H->dtype, act_sigmoid(ldt(W, s * ws)));
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t xb = rowoff(X, r, n), xs = laststride(X);
+        for (int64_t i = 0; i < n; ++i) {
+            float acc = 0.0f;
+            for (int64_t s = 0; s < hc; ++s)
+                acc += factor[s] * ldt(H, wide_off(H, r, s, i, n, hc));
+            stt(X, xb + i * xs, acc);
+        }
+    }
+    return RAD_OK;
+}
+
+int ref_wide_write(const RadArgs* a, RadStream) {
+    if (!have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *H = &a->t[0], *U = &a->t[1], *WL = &a->t[2], *RL = &a->t[3];
+    const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
+    const float max_forget = p_f32(a, "max_forget", 0.0f);
+    if (n <= 0 || hc < 1 || numel(WL) < hc || numel(RL) < hc || max_forget < 0.0f ||
+        !std::isfinite(max_forget))
+        return RAD_E_SHAPE;
+    const int64_t rows = rows_of(U, n);
+    if (rows <= 0 || numel(U) < rows * n || numel(H) < rows * hc * n) return RAD_E_SHAPE;
+    float wr[64], ret[64];
+    if (hc > 64) return RAD_E_UNSUPPORTED;
+    const int64_t wls = WL->rank >= 2 ? WL->stride[WL->rank - 1] : 1;
+    const int64_t rls = RL->rank >= 2 ? RL->stride[RL->rank - 1] : 1;
+    for (int64_t s = 0; s < hc; ++s) {
+        wr[s] = 2.0f * act_sigmoid(ldt(WL, s * wls));
+        ret[s] = 1.0f - max_forget * act_sigmoid(-ldt(RL, s * rls));
+    }
+    const RadTensor* Hm = H;
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t ub = rowoff(U, r, n), us = laststride(U);
+        for (int64_t i = 0; i < n; ++i) {
+            const float upd = ldt(U, ub + i * us);
+            for (int64_t s = 0; s < hc; ++s) {
+                const int64_t off = wide_off(Hm, r, s, i, n, hc);
+                const float old = ldt(Hm, off);
+                stt(Hm, off, ret[s] * old + wr[s] * upd);
+            }
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ cast */
 /* `from` and `to` exist for the selector (each dtype pair is a different kernel). Ref ignores them
  * and uses the tensors' own dtypes, which describe the bytes. */

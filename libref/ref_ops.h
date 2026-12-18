@@ -128,6 +128,9 @@ REF_OP_DECL(ref_mla_attn);
 REF_OP_DECL(ref_mla_attn_paged);
 REF_OP_DECL(ref_gelu_mul);
 REF_OP_DECL(ref_act_mul);
+REF_OP_DECL(ref_clamped_relu2);
+REF_OP_DECL(ref_wide_read);
+REF_OP_DECL(ref_wide_write);
 REF_OP_DECL(ref_mul_weight);
 REF_OP_DECL(ref_seg_mean_bf16_sum);
 REF_OP_DECL(ref_seg_mean);
@@ -390,6 +393,10 @@ REF_OP_DECL(ref_gdn_conv_update_tree);
 REF_OP_DECL(ref_gdn_recurrent_update_tree);
 REF_OP_DECL(ref_gdn_conv_recurrent_update_tree);
 REF_OP_DECL(ref_gdn_gated_rmsnorm);
+REF_OP_DECL(ref_cu_mul);
+REF_OP_DECL(ref_gdp_prep);
+REF_OP_DECL(ref_gdp_recurrent_update);
+REF_OP_DECL(ref_gdp_gated_norm);
 
 /* ---- collectives */
 REF_OP_DECL(ref_all_reduce);
@@ -468,6 +475,10 @@ REF_OP_DECL(ref_dsa_index_store);
 REF_OP_DECL(ref_dsa_token_score);
 REF_OP_DECL(ref_dsa_token_select);
 REF_OP_DECL(ref_mla_attn_sparse);
+/* NemoChonk sparse attention (ref_sdsa.cpp) */
+REF_OP_DECL(ref_dsa_quant);
+REF_OP_DECL(ref_kv_store_fp8ds);
+REF_OP_DECL(ref_mqa_attn_sparse);
 
 /* Hy4Flash ops */
 REF_OP_DECL(ref_attn_kv_sink);

@@ -47,6 +47,7 @@
 #include "ref_common.h"
 #include "ref_ops.h"
 #include "rad_gdn_anchor.h"
+#include "rad_gdp_anchor.h"
 
 #include <algorithm>
 
@@ -1103,4 +1104,571 @@ int ref_gdn_conv_recurrent_update_tree(const RadArgs* a, RadStream) {
     const RadTensor* par = a->n_t > 18 ? t_in(a, 18) : nullptr;
     if (!par || !par->data) return RAD_E_INVAL;
     return conv_recurrent_impl(a, par);
+}
+
+/* ================================================================== gated delta product */
+/* Gated DeltaProduct (GDP) ops. The layouts mirror libref/ref_gdn.cpp's conventions but use the
+ * expanded-row form the architecture plugin consumes:
+ *
+ *   x          [M, conv_dim] bf16/f16/f32, channels [q (H*K) | k (H*U*K) | v (H*U*V)]
+ *   a, b       [M, H] and [M, H*U] decay and beta logits
+ *   A_log      [H], dt_bias [H] f32 weights
+ *   q, k       [U*M, H*K] or rank-3 [U*M, H, K]
+ *   v          [U*M, H*V] or rank-3 [U*M, H, V]
+ *   g, beta    [U*M, H] f32
+ *   state      [n_slots, H, V, K] f32 (last two dims compact, all strides honoured)
+ *   state_idx  [N, width] i32, num_accepted [N] i32, cu [N+1] i32
+ *   o          [M, H*V] or rank-3 [M, H, V] bf16
+ *
+ * `U` is `num_householder`. The prep op expands each token into U rows, l2-normalises q/k and
+ * accumulates the chunk-local log-decay over expanded rows; the decode op applies the recurrence
+ * one token at a time with U delta steps. */
+
+namespace {
+
+/* Element [r, c] of a row-major 2-D operand of width `cols`, honouring its row pitch. */
+static inline int64_t gdp_mat_off(const RadTensor* t, int64_t r, int64_t c, int64_t cols) {
+    if (t->rank >= 2 && t->shape[t->rank - 1] == cols)
+        return rowoff(t, r, cols) + c * t->stride[t->rank - 1];
+    if (t->rank == 2) return r * t->stride[0] + c * t->stride[1];
+    return r * cols + c;
+}
+
+/* Logical shape checks for the expanded outputs. */
+static bool gdp_shape3_ok(const RadTensor* t, int64_t rows, int64_t H, int64_t W) {
+    if (!t || !t->data) return false;
+    if (t->rank >= 3) {
+        const uint32_t r = t->rank;
+        return t->shape[r - 3] == rows && t->shape[r - 2] == H && t->shape[r - 1] == W;
+    }
+    if (t->rank == 2) {
+        if (t->shape[1] == H * W) return t->shape[0] == rows;
+        if (t->shape[1] == W) return t->shape[0] == rows * H;
+        return false;
+    }
+    if (t->rank == 1) return numel(t) >= rows * H * W;
+    return false;
+}
+
+static bool gdp_shape2_ok(const RadTensor* t, int64_t rows, int64_t H) {
+    if (!t || !t->data) return false;
+    if (t->rank >= 3) {
+        const uint32_t r = t->rank;
+        return t->shape[r - 3] == rows && t->shape[r - 2] == H && t->shape[r - 1] == 1;
+    }
+    if (t->rank == 2) {
+        if (t->shape[1] == H) return t->shape[0] == rows;
+        if (t->shape[1] == 1) return t->shape[0] == rows * H;
+        return false;
+    }
+    if (t->rank == 1) return numel(t) >= rows * H;
+    return false;
+}
+
+static inline int64_t gdp_out3_off(const RadTensor* t, int64_t rows, int64_t e, int64_t h,
+                                   int64_t d, int64_t H, int64_t W) {
+    const uint32_t r = t->rank;
+    if (r >= 3)
+        return e * t->stride[r - 3] + h * t->stride[r - 2] + d * t->stride[r - 1];
+    if (r == 2) {
+        if (t->shape[1] == H * W)
+            return e * t->stride[0] + (h * W + d) * t->stride[1];
+        if (t->shape[1] == W && t->shape[0] >= rows * H)
+            return (e * H + h) * t->stride[0] + d * t->stride[1];
+        return e * t->stride[0] + (h * W + d) * t->stride[1];
+    }
+    if (r == 1) return ((e * H + h) * W + d) * t->stride[0];
+    return (e * H + h) * W + d;
+}
+
+static inline int64_t gdp_out2_off(const RadTensor* t, int64_t rows, int64_t e, int64_t h,
+                                   int64_t H) {
+    const uint32_t r = t->rank;
+    if (r >= 3)
+        return e * t->stride[r - 3] + h * t->stride[r - 2];
+    if (r == 2) {
+        if (t->shape[1] == H) return e * t->stride[0] + h * t->stride[1];
+        if (t->shape[1] == 1 && t->shape[0] >= rows * H)
+            return (e * H + h) * t->stride[0];
+        return e * t->stride[0] + h * t->stride[1];
+    }
+    if (r == 1) return (e * H + h) * t->stride[0];
+    return e * H + h;
+}
+
+static inline int64_t gdp_z_off(const RadTensor* z, int64_t t, int64_t h, int64_t d,
+                                int64_t H, int64_t V) {
+    const uint32_t r = z->rank;
+    if (r >= 3)
+        return t * z->stride[r - 3] + h * z->stride[r - 2] + d * z->stride[r - 1];
+    if (r == 2) return t * z->stride[0] + (h * V + d) * z->stride[1];
+    if (r == 1) return (t * H * V + h * V + d) * z->stride[0];
+    return t * H * V + h * V + d;
+}
+
+static inline int64_t gdp_idx_off(const RadTensor* idx, int64_t s, int64_t col,
+                                  int64_t width) {
+    if (idx->rank >= 2)
+        return rowoff(idx, s, width) + col * idx->stride[idx->rank - 1];
+    return offlin(idx, s * width + col);
+}
+
+}  /* namespace */
+
+/* ------------------------------------------------------------------ cu_mul */
+int ref_cu_mul(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *len = &a->t[0], *out = &a->t[1];
+    const int64_t M = numel(out);
+    if (M <= 0 || numel(len) < M) return RAD_E_SHAPE;
+    const int64_t mult = p_int(a, "mult", 1);
+    const int64_t base = ld_int(len->dtype, len->data, offlin(len, 0));
+    REF_PAR_FOR(M)
+    for (int64_t j = 0; j < M; ++j) {
+        const int64_t v = ld_int(len->dtype, len->data, offlin(len, j));
+        st_int(out->dtype, out->data, offlin(out, j), mult * (v - base));
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ gdp_prep */
+int ref_gdp_prep(const RadArgs* a, RadStream) {
+    if (!a || a->n_t < 11 || !have(a, 11)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *av = &a->t[1], *bv = &a->t[2];
+    const RadTensor *alog = &a->t[3], *dtb = &a->t[4], *cu = &a->t[5];
+    const RadTensor *q = &a->t[6], *k = &a->t[7], *v = &a->t[8];
+    const RadTensor *g = &a->t[9], *beta = &a->t[10];
+
+    const int64_t K = p_int(a, "head_k", 0), V = p_int(a, "head_v", 0);
+    const int64_t U = p_int(a, "num_householder", 0), chunk = p_int(a, "chunk", 0);
+    if (K <= 0 || V <= 0 || U <= 0 || chunk <= 0) return RAD_E_SHAPE;
+    const float l2eps = p_f32(a, "l2_eps", 1e-6f);
+    const float spthr = p_f32(a, "softplus_thr", 20.0f);
+    const RadParam* lbp = p_find(a, "lower_bound");
+    const bool has_lb = lbp != nullptr;
+    const float lb = has_lb ? p_f32(a, "lower_bound", 0.0f) : 0.0f;
+    if (!std::isfinite(l2eps) || l2eps < 0 || !std::isfinite(spthr) ||
+        (has_lb && !std::isfinite(lb)))
+        return RAD_E_INVAL;
+
+    if (x->rank < 2) return RAD_E_SHAPE;
+    const int64_t conv_dim = x->shape[x->rank - 1];
+    const int64_t per_head = K + U * K + U * V;
+    if (per_head <= 0 || conv_dim <= 0 || conv_dim % per_head) return RAD_E_SHAPE;
+    const int64_t H = conv_dim / per_head;
+    if (H <= 0) return RAD_E_SHAPE;
+    const int64_t M = numel(x) / conv_dim;
+    if (M <= 0) return RAD_E_SHAPE;
+
+    if (av->rank < 1 || (av->rank >= 2 && av->shape[av->rank - 1] != H) ||
+        numel(av) < M * H)
+        return RAD_E_SHAPE;
+    if (bv->rank < 1 || (bv->rank >= 2 && bv->shape[bv->rank - 1] != H * U) ||
+        numel(bv) < M * H * U)
+        return RAD_E_SHAPE;
+    if (numel(alog) < H || numel(dtb) < H) return RAD_E_SHAPE;
+    if (numel(cu) < 1) return RAD_E_SHAPE;
+    const int64_t N = numel(cu) - 1;
+    const int64_t rows = U * M;
+    if (!gdp_shape3_ok(q, rows, H, K) || !gdp_shape3_ok(k, rows, H, K) ||
+        !gdp_shape3_ok(v, rows, H, V) || !gdp_shape2_ok(g, rows, H) ||
+        !gdp_shape2_ok(beta, rows, H))
+        return RAD_E_SHAPE;
+
+    const int64_t qdim = H * K, kdim = H * U * K;
+    const int64_t base = cu_at(cu, 0);
+
+    REF_PAR_FOR(M * H * (U * (K + V) + K))
+    for (int64_t th = 0; th < M * H; ++th) {
+        const int64_t t = th / H, h = th % H;
+        const float al = ldt(alog, offlin(alog, h));
+        const float dt = ldt(dtb, offlin(dtb, h));
+        float g0 = -ref_exp(al) *
+                   act_softplus(ldt(av, gdp_mat_off(av, t, h, H)) + dt, spthr);
+        if (has_lb && g0 < lb) g0 = lb;
+
+        float sq = 0.0f;
+        for (int64_t d = 0; d < K; ++d) {
+            const float val = ldt(x, gdp_mat_off(x, t, h * K + d, conv_dim));
+            sq += val * val;
+        }
+        const float qs = 1.0f / std::sqrt(sq + l2eps);
+
+        for (int64_t j = 0; j < U; ++j) {
+            const int64_t e = U * t + j;
+            stt(g, gdp_out2_off(g, rows, e, h, H), j == 0 ? g0 : 0.0f);
+            const float bval = ldt(bv, gdp_mat_off(bv, t, h * U + j, H * U));
+            stt(beta, gdp_out2_off(beta, rows, e, h, H), act_sigmoid(bval));
+
+            const int64_t kc = qdim + (h * U + j) * K;
+            float sk = 0.0f;
+            for (int64_t d = 0; d < K; ++d) {
+                const float val = ldt(x, gdp_mat_off(x, t, kc + d, conv_dim));
+                sk += val * val;
+            }
+            const float ks = 1.0f / std::sqrt(sk + l2eps);
+            for (int64_t d = 0; d < K; ++d) {
+                const float val = ldt(x, gdp_mat_off(x, t, kc + d, conv_dim));
+                stt(k, gdp_out3_off(k, rows, e, h, d, H, K), val * ks);
+            }
+            const int64_t vc = qdim + kdim + (h * U + j) * V;
+            for (int64_t d = 0; d < V; ++d) {
+                const float val = ldt(x, gdp_mat_off(x, t, vc + d, conv_dim));
+                stt(v, gdp_out3_off(v, rows, e, h, d, H, V), val);
+            }
+            if (j == U - 1) {
+                for (int64_t d = 0; d < K; ++d) {
+                    const float val = ldt(x, gdp_mat_off(x, t, h * K + d, conv_dim));
+                    stt(q, gdp_out3_off(q, rows, e, h, d, H, K), val * qs);
+                }
+            } else {
+                for (int64_t d = 0; d < K; ++d)
+                    stt(q, gdp_out3_off(q, rows, e, h, d, H, K), 0.0f);
+            }
+        }
+    }
+
+    if (N > 0) {
+        REF_PAR_FOR(N * H * (int64_t)chunk * 8)
+        for (int64_t sh = 0; sh < N * H; ++sh) {
+            const int64_t s = sh / H, h = sh % H;
+            int64_t t0 = cu_at(cu, s) - base;
+            int64_t t1 = cu_at(cu, s + 1) - base;
+            if (t0 < 0) t0 = 0;
+            if (t1 > M) t1 = M;
+            if (t1 <= t0) continue;
+            const int64_t es = U * t0, ee = U * t1;
+            for (int64_t c0 = es; c0 < ee; c0 += chunk) {
+                const int64_t c1 = c0 + chunk < ee ? c0 + chunk : ee;
+                float acc = 0.0f;
+                for (int64_t e = c0; e < c1; ++e) {
+                    const int64_t off = gdp_out2_off(g, rows, e, h, H);
+                    acc += ldt(g, off);
+                    stt(g, off, acc);
+                }
+            }
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ gdp_recurrent_update */
+/* `state_form` per_candidate (the default): the initial state comes from state_idx column
+ * num_accepted - 1 and token t writes column min(t, width - 1). `anchor` (rad_gdp_anchor.h): column
+ * 0's slot is the committed state and column 3's the replay records; the first num_accepted records
+ * of the previous step are replayed onto the anchor, the anchor is written back, and each token of
+ * this step leaves its record and no state. The replay applies a record exactly as the token loop
+ * applied it (the same decay exponent, normalised key, value and beta, in the same order), so an
+ * accepted token's state is bit for bit the one the verify computed. */
+int ref_gdp_recurrent_update(const RadArgs* a, RadStream) {
+    if (!a || a->n_t < 10) return RAD_E_INVAL;
+    const char* sf = p_str(a, "state_form", "per_candidate");
+    const bool anchor = sf && std::strcmp(sf, "anchor") == 0;
+    if (!anchor && sf && std::strcmp(sf, "per_candidate") != 0) return RAD_E_UNSUPPORTED;
+    const RadTensor *x = &a->t[0], *av = &a->t[1], *bv = &a->t[2];
+    const RadTensor *alog = &a->t[3], *dtb = &a->t[4], *state = &a->t[5];
+    const RadTensor *sidx = &a->t[6], *nacc = t_in(a, 7), *cu = &a->t[8];
+    const RadTensor *o = &a->t[9];
+    if (!x->data || !av->data || !bv->data || !alog->data || !dtb->data || !state->data ||
+        !sidx->data || !cu->data || !o->data)
+        return RAD_E_INVAL;
+
+    const int64_t K = p_int(a, "head_k", 0), V = p_int(a, "head_v", 0);
+    const int64_t U = p_int(a, "num_householder", 0);
+    if (K <= 0 || V <= 0 || U <= 0) return RAD_E_SHAPE;
+    const float scale = p_f32(a, "scale", 1.0f);
+    const float l2eps = p_f32(a, "l2_eps", 1e-6f);
+    const float spthr = p_f32(a, "softplus_thr", 20.0f);
+    const RadParam* lbp = p_find(a, "lower_bound");
+    const bool has_lb = lbp != nullptr;
+    const float lb = has_lb ? p_f32(a, "lower_bound", 0.0f) : 0.0f;
+    if (!std::isfinite(scale) || !std::isfinite(l2eps) || l2eps < 0 ||
+        !std::isfinite(spthr) || (has_lb && !std::isfinite(lb)))
+        return RAD_E_INVAL;
+
+    if (x->rank < 2) return RAD_E_SHAPE;
+    const int64_t conv_dim = x->shape[x->rank - 1];
+    const int64_t per_head = K + U * K + U * V;
+    if (per_head <= 0 || conv_dim <= 0 || conv_dim % per_head) return RAD_E_SHAPE;
+    const int64_t H = conv_dim / per_head;
+    if (H <= 0) return RAD_E_SHAPE;
+    const int64_t M = numel(x) / conv_dim;
+    if (M <= 0) return RAD_E_SHAPE;
+
+    if (av->rank < 1 || (av->rank >= 2 && av->shape[av->rank - 1] != H) ||
+        numel(av) < M * H)
+        return RAD_E_SHAPE;
+    if (bv->rank < 1 || (bv->rank >= 2 && bv->shape[bv->rank - 1] != H * U) ||
+        numel(bv) < M * H * U)
+        return RAD_E_SHAPE;
+    if (numel(alog) < H || numel(dtb) < H) return RAD_E_SHAPE;
+    if (numel(cu) < 2) return RAD_E_SHAPE;
+    const int64_t N = numel(cu) - 1;
+    if (nacc && numel(nacc) < N) return RAD_E_SHAPE;
+
+    if (state->rank != 4 || state->shape[1] != H || state->shape[2] != V ||
+        state->shape[3] != K || state->shape[0] <= 0)
+        return RAD_E_SHAPE;
+    const int64_t slots = state->shape[0];
+    int64_t width = 1;
+    if (sidx->rank >= 2) width = sidx->shape[sidx->rank - 1];
+    else if (numel(sidx) >= N && N > 0) width = numel(sidx) / N;
+    if (width <= 0 || numel(sidx) < N * width) return RAD_E_SHAPE;
+    if (!gdp_shape3_ok(o, M, H, V)) return RAD_E_SHAPE;
+
+    for (int64_t s = 0; s < N; ++s)
+        for (int64_t c = 0; c < width; ++c) {
+            const int64_t slot =
+                ld_int(sidx->dtype, sidx->data, gdp_idx_off(sidx, s, c, width));
+            if (slot >= slots) return RAD_E_SHAPE;
+        }
+
+    const V4 stv = v4(state, H, V, K);
+    const int64_t qdim = H * K, kdim = H * U * K;
+    /* The anchor names its two slots in columns 0 and 3, reads a head's record block densely, and
+     * holds every window's records and every accepted prefix in one block. Checked before any
+     * write. */
+    const int64_t rec = rad_gdp_anchor_rec(K, V, U), tmax = rad_gdp_anchor_tmax(K, V, U);
+    if (anchor) {
+        if (width < RAD_GDP_RECORD_COL + 1 || tmax < 1) return RAD_E_SHAPE;
+        if (stv.s3 != 1 || stv.s2 != K) return RAD_E_STRIDE;
+        for (int64_t s = 0; s < N; ++s) {
+            const int64_t na = nacc ? ld_int(nacc->dtype, nacc->data, offlin(nacc, s)) : 1;
+            if (cu_at(cu, s + 1) - cu_at(cu, s) > tmax || na > tmax) return RAD_E_SHAPE;
+        }
+    }
+    if (anchor) {
+        REF_PAR_FOR((int64_t)N * H * V * K)
+        for (int64_t sh = 0; sh < N * H; ++sh) {
+            const int64_t s = sh / H, h = sh % H;
+            const int64_t bos = cu_at(cu, s), eos = cu_at(cu, s + 1);
+            const int64_t t0 = bos < 0 ? 0 : bos;
+            const int64_t t1 = eos > M ? M : eos;
+            if (t1 <= t0) continue;
+            int64_t na = nacc ? ld_int(nacc->dtype, nacc->data, offlin(nacc, s)) : 1;
+            if (na < 0) na = 0;
+            const int64_t anc = ld_int(sidx->dtype, sidx->data,
+                                       gdp_idx_off(sidx, s, RAD_GDP_ANCHOR_COL, width));
+            const int64_t fac = ld_int(sidx->dtype, sidx->data,
+                                       gdp_idx_off(sidx, s, RAD_GDP_RECORD_COL, width));
+            float* S = ws_get((size_t)(V * K + K + V));
+            float* kn = S + V * K;
+            float* vv = kn + K;
+            /* No anchor slot: start from zeros and keep nothing (per_candidate's absent slot). */
+            for (int64_t e = 0; e < V; ++e)
+                for (int64_t d = 0; d < K; ++d)
+                    S[e * K + d] = anc >= 0 ? ldt(state, at4(stv, anc, h, e, d)) : 0.0f;
+            const int64_t fb = fac >= 0 ? at4(stv, fac, h, 0, 0) : 0;
+            /* One token's update: decay by e^g, then U delta steps from (k_j, v_j, beta_j). */
+            auto delta = [&](const float* k, const float* v, float bt) {
+                for (int64_t e = 0; e < V; ++e) {
+                    float* row = S + e * K;
+                    float pred = 0.0f;
+                    for (int64_t d = 0; d < K; ++d) pred += row[d] * k[d];
+                    const float u = bt * (v[e] - pred);
+                    for (int64_t d = 0; d < K; ++d) row[d] += u * k[d];
+                }
+            };
+            if (anc >= 0 && fac >= 0) {
+                for (int64_t i = 0; i < na; ++i) {
+                    const int64_t base = fb + i * rec;
+                    const float dec = ref_exp(ldt(state, base));
+                    for (int64_t k = 0; k < V * K; ++k) S[k] *= dec;
+                    for (int64_t j = 0; j < U; ++j) {
+                        const int64_t kb = base + 1 + j * (K + V + 1);
+                        for (int64_t d = 0; d < K; ++d) kn[d] = ldt(state, kb + d);
+                        for (int64_t e = 0; e < V; ++e) vv[e] = ldt(state, kb + K + e);
+                        delta(kn, vv, ldt(state, kb + K + V));
+                    }
+                }
+                /* The replay is done, so the anchor can take the advanced state. */
+                for (int64_t e = 0; e < V; ++e)
+                    for (int64_t d = 0; d < K; ++d)
+                        stt(state, at4(stv, anc, h, e, d), S[e * K + d]);
+            }
+            const float al = ldt(alog, offlin(alog, h));
+            const float dt = ldt(dtb, offlin(dtb, h));
+            for (int64_t t = t0; t < t1; ++t) {
+                const int64_t base = fb + (t - bos) * rec;
+                const bool keep = anc >= 0 && fac >= 0;
+                const float aval = ldt(av, gdp_mat_off(av, t, h, H));
+                float g0 = -ref_exp(al) * act_softplus(aval + dt, spthr);
+                if (has_lb && g0 < lb) g0 = lb;
+                if (keep) stt(state, base, g0);
+                const float dec = ref_exp(g0);
+                for (int64_t i = 0; i < V * K; ++i) S[i] *= dec;
+                for (int64_t j = 0; j < U; ++j) {
+                    const int64_t kc = qdim + (h * U + j) * K;
+                    float sk = 0.0f;
+                    for (int64_t d = 0; d < K; ++d) {
+                        const float val = ldt(x, gdp_mat_off(x, t, kc + d, conv_dim));
+                        sk += val * val;
+                    }
+                    const float ik = 1.0f / std::sqrt(sk + l2eps);
+                    for (int64_t d = 0; d < K; ++d)
+                        kn[d] = ldt(x, gdp_mat_off(x, t, kc + d, conv_dim)) * ik;
+                    const float beta =
+                        act_sigmoid(ldt(bv, gdp_mat_off(bv, t, h * U + j, H * U)));
+                    const int64_t vc = qdim + kdim + (h * U + j) * V;
+                    for (int64_t e = 0; e < V; ++e)
+                        vv[e] = ldt(x, gdp_mat_off(x, t, vc + e, conv_dim));
+                    if (keep) {
+                        const int64_t kb = base + 1 + j * (K + V + 1);
+                        for (int64_t d = 0; d < K; ++d) stt(state, kb + d, kn[d]);
+                        for (int64_t e = 0; e < V; ++e) stt(state, kb + K + e, vv[e]);
+                        stt(state, kb + K + V, beta);
+                    }
+                    delta(kn, vv, beta);
+                }
+                float sq = 0.0f;
+                for (int64_t d = 0; d < K; ++d) {
+                    const float val = ldt(x, gdp_mat_off(x, t, h * K + d, conv_dim));
+                    sq += val * val;
+                }
+                const float iq = 1.0f / std::sqrt(sq + l2eps);
+                for (int64_t d = 0; d < K; ++d)
+                    kn[d] = ldt(x, gdp_mat_off(x, t, h * K + d, conv_dim)) * iq;
+                for (int64_t d = 0; d < K; ++d) kn[d] *= scale;
+                for (int64_t e = 0; e < V; ++e) {
+                    const float* row = S + e * K;
+                    float acc = 0.0f;
+                    for (int64_t d = 0; d < K; ++d) acc += row[d] * kn[d];
+                    stt(o, gdp_out3_off(o, M, t, h, e, H, V), acc);
+                }
+            }
+        }
+        return RAD_OK;
+    }
+    REF_PAR_FOR((int64_t)N * H * V * K)
+    for (int64_t sh = 0; sh < N * H; ++sh) {
+        const int64_t s = sh / H, h = sh % H;
+        const int64_t bos = cu_at(cu, s), eos = cu_at(cu, s + 1);
+        const int64_t t0 = bos < 0 ? 0 : bos;
+        const int64_t t1 = eos > M ? M : eos;
+        if (t1 <= t0) continue;
+        const int64_t na = nacc ? ld_int(nacc->dtype, nacc->data, offlin(nacc, s)) : 1;
+        const int64_t rdcol = na > 0 ? std::min<int64_t>(na - 1, width - 1) : -1;
+        const int64_t rslot =
+            rdcol >= 0 ? ld_int(sidx->dtype, sidx->data, gdp_idx_off(sidx, s, rdcol, width))
+                       : -1;
+        float* S = ws_get((size_t)(V * K + K));
+        float* kn = S + V * K;
+        if (rslot >= 0) {
+            for (int64_t e = 0; e < V; ++e)
+                for (int64_t d = 0; d < K; ++d)
+                    S[e * K + d] = ldt(state, at4(stv, rslot, h, e, d));
+        } else {
+            for (int64_t i = 0; i < V * K; ++i) S[i] = 0.0f;
+        }
+        const float al = ldt(alog, offlin(alog, h));
+        const float dt = ldt(dtb, offlin(dtb, h));
+        for (int64_t t = t0; t < t1; ++t) {
+            const float aval = ldt(av, gdp_mat_off(av, t, h, H));
+            float g0 = -ref_exp(al) * act_softplus(aval + dt, spthr);
+            if (has_lb && g0 < lb) g0 = lb;
+            const float dec = ref_exp(g0);
+            for (int64_t i = 0; i < V * K; ++i) S[i] *= dec;
+
+            for (int64_t j = 0; j < U; ++j) {
+                const int64_t kc = qdim + (h * U + j) * K;
+                float sk = 0.0f;
+                for (int64_t d = 0; d < K; ++d) {
+                    const float val = ldt(x, gdp_mat_off(x, t, kc + d, conv_dim));
+                    sk += val * val;
+                }
+                const float ik = 1.0f / std::sqrt(sk + l2eps);
+                for (int64_t d = 0; d < K; ++d)
+                    kn[d] = ldt(x, gdp_mat_off(x, t, kc + d, conv_dim)) * ik;
+                const float beta =
+                    act_sigmoid(ldt(bv, gdp_mat_off(bv, t, h * U + j, H * U)));
+                const int64_t vc = qdim + kdim + (h * U + j) * V;
+                for (int64_t e = 0; e < V; ++e) {
+                    float* row = S + e * K;
+                    float pred = 0.0f;
+                    for (int64_t d = 0; d < K; ++d) pred += row[d] * kn[d];
+                    const float vv = ldt(x, gdp_mat_off(x, t, vc + e, conv_dim));
+                    const float u = beta * (vv - pred);
+                    for (int64_t d = 0; d < K; ++d) row[d] += u * kn[d];
+                }
+            }
+
+            float sq = 0.0f;
+            for (int64_t d = 0; d < K; ++d) {
+                const float val = ldt(x, gdp_mat_off(x, t, h * K + d, conv_dim));
+                sq += val * val;
+            }
+            const float iq = 1.0f / std::sqrt(sq + l2eps);
+            for (int64_t d = 0; d < K; ++d)
+                kn[d] = ldt(x, gdp_mat_off(x, t, h * K + d, conv_dim)) * iq;
+            for (int64_t d = 0; d < K; ++d) kn[d] *= scale;
+            for (int64_t e = 0; e < V; ++e) {
+                const float* row = S + e * K;
+                float acc = 0.0f;
+                for (int64_t d = 0; d < K; ++d) acc += row[d] * kn[d];
+                stt(o, gdp_out3_off(o, M, t, h, e, H, V), acc);
+            }
+
+            int64_t tlocal = t - bos;
+            if (tlocal < 0) tlocal = 0;
+            const int64_t wcol = tlocal < width ? tlocal : width - 1;
+            const int64_t wslot =
+                ld_int(sidx->dtype, sidx->data, gdp_idx_off(sidx, s, wcol, width));
+            if (wslot >= 0)
+                for (int64_t e = 0; e < V; ++e)
+                    for (int64_t d = 0; d < K; ++d)
+                        stt(state, at4(stv, wslot, h, e, d), S[e * K + d]);
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ gdp_gated_norm */
+int ref_gdp_gated_norm(const RadArgs* a, RadStream) {
+    if (!have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *z = &a->t[1], *w = &a->t[2], *o = &a->t[3];
+    const int64_t H = p_int(a, "heads", 0), V = p_int(a, "head_v", 0);
+    const int64_t U = p_int(a, "num_householder", 0);
+    const float eps = p_f32(a, "eps", 1e-5f);
+    if (H <= 0 || V <= 0 || U <= 0 || !std::isfinite(eps) || eps < 0) return RAD_E_SHAPE;
+
+    int64_t M = 0;
+    if (o->rank >= 3) {
+        const uint32_t r = o->rank;
+        if (o->shape[r - 2] != H || o->shape[r - 1] != V) return RAD_E_SHAPE;
+        M = o->shape[r - 3];
+    } else if (o->rank == 2) {
+        if (o->shape[1] == H * V) M = o->shape[0];
+        else if (o->shape[1] == V && o->shape[0] % H == 0) M = o->shape[0] / H;
+        else return RAD_E_SHAPE;
+    } else if (o->rank == 1) {
+        if (numel(o) % (H * V)) return RAD_E_SHAPE;
+        M = numel(o) / (H * V);
+    } else return RAD_E_SHAPE;
+    if (M <= 0) return RAD_E_SHAPE;
+    if (!gdp_shape3_ok(x, U * M, H, V) || !gdp_shape3_ok(o, M, H, V) ||
+        numel(z) < M * H * V || numel(w) < H * V)
+        return RAD_E_SHAPE;
+    if (z->rank == 0 || (z->rank == 2 && (z->shape[0] < M || z->shape[1] < H * V)))
+        return RAD_E_SHAPE;
+
+    REF_PAR_FOR((int64_t)M * H * V)
+    for (int64_t th = 0; th < M * H; ++th) {
+        const int64_t t = th / H, h = th % H;
+        const int64_t r = U * t + (U - 1);
+        float* gbuf = ws_get((size_t)V);
+        float ss = 0.0f;
+        for (int64_t d = 0; d < V; ++d) {
+            const float xv = ldt(x, gdp_out3_off(x, U * M, r, h, d, H, V));
+            const float zv = ldt(z, gdp_z_off(z, t, h, d, H, V));
+            const float gd = xv * act_silu(zv);
+            gbuf[d] = gd;
+            ss += gd * gd;
+        }
+        const float inv = 1.0f / std::sqrt(ss / (float)V + eps);
+        for (int64_t d = 0; d < V; ++d) {
+            const float wv = ldt(w, offlin(w, h * V + d));
+            stt(o, gdp_out3_off(o, M, t, h, d, H, V), (gbuf[d] * inv) * wv);
+        }
+    }
+    return RAD_OK;
 }

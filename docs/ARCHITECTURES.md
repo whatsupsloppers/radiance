@@ -23,6 +23,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/gptoss` | `gptoss` | OpenAI GPT-OSS 20B (24L/32E) & 120B (36L/128E), alternating 128-window & full sink GQA 64/8 (`head_dim` 64), YaRN 131K, Harmony reasoning & tools, IQ8R trunk + IQR-V4 experts, TP 1/2/4/8 |
 | `arch/bailing_hybrid*` | `bailing_hybrid` | Ling-3.0-flash / tiny (IQ8R + 5 GGUF variants: `iq4_nl`, `q4_K_M`, `q5_K_M`, `q6_K`, `q8_0`), MLA paged prefill |
 | `arch/nemotronh` | `nemotronh` | NVIDIA Nemotron-3.5-Bolt-74B-A9B hybrid Mamba/attention/MoE, IQ2_XXS/IQ8R, LiliCorr drafter |
+| `arch/nemochonk` | `nemochonk` | Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview: gated DeltaProduct (3 Householder steps) + DSA sparse MQA (4-head FP8 lightning indexer, 256-wide heads), latent MoE with byte-exact MXFP4 experts, 3-stream wide residual, IQ8R trunk, MTP drafter (depth 3), Pixtral vision, TP 1/2/4 |
 | `arch/flint` | `flint` | Recursive Flint 39.8B-A2.5B, sink attention + 513 sliding window, IQ8R |
 | `arch/inkling2` | `inkling2` | Inkling 2 Mini loop backbone, relative attention (`RADIANCE_REL_COMPACT_MIN`), vision, DFlash2, `hc=1` control vector |
 | `arch/museglimmer`, `museglimmer_ct` | `museglimmer` | Meta Muse Glimmer 30B (BF16, W4A8, IQ8R, IQR-V4), windowed ViT + video, DFlash2 |
@@ -185,3 +186,40 @@ Target RDNA4 (`exl3i`, `^gfx12`) with the `mad` codebook. The EXL3-V3 kernel, qu
 
 ### OpenAI GPT-OSS (`gptoss`)
 Upstream releases ship MXFP4 experts at width `2880` (not a multiple of `256` for IQ8R / `128` for IQR-V4). Run `python3 tools/gptoss_prep.py <hf_dir> <out_bf16_dir> --pad 3072` first to dequantise MXFP4, de-interleave `gate_up` into `[gate | up]`, and zero-pad `2880 -> 3072` with exact folded RMSNorm scaling (`w * sqrt(15/16)`, `eps * 15/16`), then convert with `data/recipes/gpt-oss-20b-iq4r-v4.recipe` or `data/recipes/gpt-oss-120b-iq4r-v4.recipe` against recorded Hessians (`CALIB=<dir>`). Serve 20B with `placement: all_vram` (`tp: 1/2/4`, or Strix Halo `libhalo`), and 120B with `tp: 4, placement: all_vram, max-model-len: 131072` on 4× 32 GiB cards (or `placement: expert_tiered` on 1–2 cards).
+
+### Mistral 5 Nano / NemoChonk-Nano (`nemochonk`)
+Mistral ships the release in its own consolidated format (`params.json`, `consolidated-*.safetensors`,
+`tekken.json`, no `config.json`, no Jinja template). Convert in three steps: the tokenizer, the config the
+plugin reads, then the container. The routed experts stay byte-exact OCP MXFP4 (`fp4_e2m1*e8m0[1x32]`);
+`data/recipes/nemochonk-iq8r.recipe` makes the trunk's large projections IQ8R (the small ones stay BF16).
+
+```
+python arch/nemochonk/tools/tekken_to_tokenizer.py <release>/tekken.json <release>/tokenizer.json \
+    --tokenizer-config <release>/tokenizer_config.json
+python arch/nemochonk/tools/prep_meta.py <release> <meta>        # --text-only: no vision, no MTP head
+rad-convert --config <meta> --recipe data/recipes/nemochonk-iq8r.recipe \
+    <release>/consolidated.safetensors.index.json -o nemochonk-iq8r.rad
+```
+
+Serve with `override-chat-template: deploy/chat-templates/nemochonk.jinja` (Mistral's tekken v15 format:
+`[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]`, `[MODEL_SETTINGS]{"reasoning_effort": ...}`, `[THINK]` reasoning,
+`[TOOL_CALLS]name[ARGS]{...}` calls; text renders are token-identical to `mistral_common`). The model
+always reasons; `reasoning_effort` is `low`/`high`/`max` (default `high`), so map client words with
+`reasoning-effort-map: "minimal=low,medium=high,xhigh=max"`. Mistral recommends `temperature 1.0`,
+`top_p 1.0`, `min_p 0.005`: put them in `<container>.generation.json`.
+
+- **MTP:** `num-speculative-tokens: 2` (depth 3 is in the release; 2 was the faster setting). GDP layers
+  verify in `gdp_recurrent_update`'s anchor form (`abi/rad_gdp_anchor.h`). Greedy output is identical
+  with and without speculation, text and image prompts alike.
+- **Vision:** `mm-max-patches: 12100` (a 1540 x 1540 image) declares the Pixtral tower (needs an FFmpeg
+  build). The tower's attention defaults to `attn_dense` (f32 scores, as vLLM's reference);
+  `plugin-options: nemochonk: vision-attention: embed_attn` selects #1394's bf16-score form.
+- **TP4:** needs the coded four-rank all-reduce fix in `r4d_ar_twoshot_4rank_coded_u4.h` (prefill steps
+  over ~170 rows otherwise produce NaN logits).
+- **Measured** on 4x Radeon AI PRO R9700 (210 W cap), TP4, IQ8R trunk, MTP 2: prefill 8,355 / 7,585 /
+  7,116 tok/s at 2K / 13K / 39K-token prompts (4,577 at 250K); single-stream decode 130-210 tok/s
+  depending on how predictable the text is (98 without MTP), 517-622 tok/s across 8 streams.
+- **Credits:** the 4-head indexer score / context-scaling select rows, `mqa_attn_sparse` (h256), the
+  power-of-two E4M3 indexer quantiser, the Pixtral tower and the `mistral_common` image processor come
+  from hazyumps' parallel port in #1394 (`mistrallarge5`); the MTP head and the anchor verify layout
+  follow its design, and the elementwise fast paths follow its `r4d_nemochonk_elem_bf16` kernels.

@@ -1,0 +1,24 @@
+# nemochonk-iq8r.recipe -- Mistral NemoChonk-Nano-95B-A7B with an IQ8R trunk.
+#
+# The released checkpoint keeps its routed experts byte-exact as OCP MXFP4 and its trunk
+# as BF16 (with Blackwell MXFP8 qscale_weight sidecars).  This recipe converts the trunk's
+# large projections to rotated int8 (IQ8R, gfx1201 i8a8h WMMA): one int8 code per weight
+# under a u8 scale per (row, 256) and a bf16 row scale.  The small or geometry-specific
+# projections (GDP w_ab/wo, indexer weights_proj, router gate, embeddings, lm_head) stay
+# BF16; the routed experts keep their MXFP4 planes untouched.
+#
+#   rad-convert <release>/consolidated.safetensors.index.json \
+#       --recipe data/recipes/nemochonk-iq8r.recipe \
+#       --home ... --config ... -o nemochonk-iq8r.rad
+
+blk.*.gdp_in.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.dense_w1.weight     rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.dense_w2.weight     rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.shared_w1.weight    rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.shared_w2.weight    rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.moe_down.weight     rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.moe_up.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.dsa_wq.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.dsa_wk.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.dsa_wv.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.dsa_wo.weight       rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search

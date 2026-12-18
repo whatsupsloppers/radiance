@@ -5151,6 +5151,94 @@ void mla_sparse_i8_cases(std::vector<Hand>& hs) {
     }
 }
 
+/* ================================================================== mqa_attn_sparse at kv_dtype fp8_ds
+ *
+ * NemoChonk's 528-byte core row (kv_store_fp8ds): K's 256 E4M3 codes, V's, then four f32 scales
+ * sK0 sK1 sV0 sV1, one per 128 values. The scales differ by powers of two, so a reader that takes
+ * a neighbouring group's scale, or K's for V, disagrees. No code is a NaN (0x7F / 0xFF). */
+void mqa_sparse_fp8_cases(std::vector<Hand>& hs) {
+    const int64_t M = 3, H = 4, D = 256, bs = 4, pages = 4, max_sel = 7, rowb = 2 * D + 16;
+    std::vector<uint8_t> kv((size_t)(pages * bs * rowb));
+    for (int64_t t = 0; t < pages * bs; ++t) {
+        uint8_t* r = kv.data() + t * rowb;
+        for (int64_t c = 0; c < 2 * D; ++c) {
+            uint8_t b = (uint8_t)((t * 37 + c * 13) % 251);
+            if ((b & 0x7F) == 0x7F) b ^= 1;
+            r[c] = b;
+        }
+        const float sc[4] = { 0x1p-9f, 0x1p-6f, 0x1p-8f, 0x1p-5f };
+        std::memcpy(r + 2 * D, sc, sizeof sc);
+    }
+    Hand h("fp8_ds row, four power-of-two scales", "mqa_attn_sparse", 2e-5);
+    h.dense(RAD_BF16, { M, H, D }, [](int64_t i) { return (float)((int)(i % 19) - 9) * 0.02f; })
+     .raw(RAD_U8, { pages, 1, bs, rowb }, kv.data())
+     .dense(RAD_I32, { M, max_sel },
+            [](int64_t i) { const int64_t v[] = { 0, 5, 9, -1, 15, 3, 12,
+                                                  7, 7, 2, 14, 1, 99, 6,
+                                                  11, 4, 8, 13, 10, 0, 5 };
+                            return (float)v[i]; })
+     .idx({ 7, 5, 0 })
+     .dense(RAD_BF16, { M, H, D }, [](int64_t) { return 0.0f; }, true)
+     .pi("M", M).pi("heads", H).pi("head_dim", D).pi("block_size", bs)
+     .pf("scale", 0.0625).ps("dtype", "bf16").ps("kv_dtype", "fp8_ds");
+    hs.push_back(std::move(h));
+
+    /* §7 "Precision points": p rounded to bf16 before the PV product. Integer K and a 2^-10 scale
+     * put the logits a few thousandths apart, so p sits in (0.98, 1) off the bf16 grid; each row's
+     * two V rows are negatives, so the output is a small difference the rounding of p moves by tens of
+     * percent (tests/ref_test.cpp mqa_attn_sparse_rounds_p_to_bf16_before_pv proves libref's
+     * value). A kernel that skipped the rounding fails the 2e-5 rel_l2 here. */
+    static const float kk[4][4] = { { 1, 0, 2, 0 }, { 3, 1, 0, 1 }, { 0, 5, 1, 2 }, { 7, 2, 3, 0 } };
+    static const float vv[4][4] = { { 1, -1, 0.5f, 2 }, { -1, 1, -0.5f, -2 },
+                                    { 0.25f, -0.75f, 1, 0.5f }, { -0.25f, 0.75f, -1, -0.5f } };
+    Hand r("bf16 p rounded before PV, cancelling V", "mqa_attn_sparse", 2e-5);
+    r.dense(RAD_BF16, { 2, 2, 4 }, [](int64_t i) { return (float)((i * 3) % 5 + 1); })
+     .dense(RAD_BF16, { 1, 1, 4, 8 },
+            [](int64_t i) { const int64_t t = i / 8, c = i % 8;
+                            return c < 4 ? kk[t][c] : vv[t][c - 4]; })
+     .dense(RAD_I32, { 2, 2 }, [](int64_t i) { return (float)i; })
+     .idx({ 2, 2 })
+     .dense(RAD_BF16, { 2, 2, 4 }, [](int64_t) { return 0.0f; }, true)
+     .pi("M", 2).pi("heads", 2).pi("head_dim", 4).pi("block_size", 4)
+     .pf("scale", 0.0009765625).ps("dtype", "bf16").ps("kv_dtype", "bf16");
+    hs.push_back(std::move(r));
+}
+
+/* NemoChonk's lightning indexer as the plugin passes it: the FP8 query row-major [T, H*n] with
+ * [T, H] scales (dsa_quant over the 4-head projection), which libref reads as [T, H, n]. libref's
+ * opd_shape draws only the [T, H, n] form, so this is the one case of the other. Two sequences,
+ * so the sequence bounds and the per-sequence block table are read too. */
+void dsa_score_rowmajor_cases(std::vector<Hand>& hs) {
+    const int64_t M = 5, H = 4, n = 128, bs = 4, S = 2, blocks = 3, pages = S * blocks,
+                  cols = blocks * bs, rowb = n + 4;
+    auto fp8 = [](int64_t i, int64_t a, int64_t c) {
+        uint8_t b = (uint8_t)((i * a + c) % 251);
+        if ((b & 0x7F) == 0x7F) b ^= 1;   /* no E4M3 NaN */
+        return b;
+    };
+    std::vector<uint8_t> cache((size_t)(pages * bs * rowb));
+    for (int64_t t = 0; t < pages * bs; ++t) {
+        uint8_t* r = cache.data() + t * rowb;
+        for (int64_t c = 0; c < n; ++c) r[c] = fp8(t * n + c, 13, 37);
+        const float sc = 0x1p-6f * (float)(1 + t % 3);
+        std::memcpy(r + n, &sc, 4);
+    }
+    std::vector<uint8_t> q((size_t)(M * H * n));
+    for (int64_t i = 0; i < M * H * n; ++i) q[(size_t)i] = fp8(i, 29, 7);
+    Hand h("row-major [T, H*n] query, [T, H] scales (4-head indexer)", "dsa_token_score", 1e-5);
+    h.raw(RAD_F8E4M3, { M, H * n }, q.data())
+     .dense(RAD_F32, { M, H }, [](int64_t i) { return 0x1p-7f * (float)(1 + i % 5); })
+     .df(RAD_F32, { M, H }, 41)
+     .raw(RAD_U8, { pages, 1, bs, rowb }, cache.data())
+     .dense(RAD_I32, { S, blocks }, [](int64_t i) { return (float)((i + 2) % 6); })
+     .idx({ 5, 9, 4, 7, 11 })
+     .idx({ 0, 2, 5 })
+     .z(RAD_F32, { M, cols })
+     .pi("M", M).pi("n", n).pi("heads", H).pi("window", 2).pi("block_size", bs).pi("seqs", S)
+     .ps("dtype", "fp8_e4m3");
+    hs.push_back(std::move(h));
+}
+
 }  // namespace
 
 bool hand_cases(const Check& ck) {
@@ -5158,6 +5246,8 @@ bool hand_cases(const Check& ck) {
     shape_cases(hs);
     mla_latent_cases(hs);
     mla_sparse_i8_cases(hs);
+    mqa_sparse_fp8_cases(hs);
+    dsa_score_rowmajor_cases(hs);
     format_cases(hs);
     anchor_cases(hs);
     gdn_tree_cases(hs);

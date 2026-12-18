@@ -26,6 +26,7 @@
 #include "rad_kv_fp8.h"
 #include "rad_kv_i4r.h"
 #include "rad_yarn.h"
+#include "rad_gdp_anchor.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2672,7 +2673,8 @@ TEST(op_vocabulary) {
         "layernorm", "add", "mul", "mul_weight", "silu_mul", "gelu_mul", "act_mul", "seg_mean",
         "seg_softmax_pool",
         "seg_mean_bf16_sum",
-        "pool_rows", "pool_cols", "point_fourier", "relu", "clamp", "conv2d", "conv2d_unfold",
+        "pool_rows", "pool_cols", "point_fourier", "relu", "clamp", "clamped_relu2",
+        "wide_read", "wide_write", "conv2d", "conv2d_unfold",
         "conv1d_dw",
         "rel_sinusoid",
         "seg_sinusoid", "attn_local_rel", "gelu", "silu", "sigmoid", "logit_softcap", "multimax", "scale",
@@ -2716,6 +2718,7 @@ TEST(op_vocabulary) {
         "gdn_conv_prep", "gdn_conv_update", "gdn_kkt_solve", "gdn_chunk_scan",
         "gdn_recurrent_update", "gdn_conv_recurrent_update", "gdn_gated_rmsnorm",
         "gdn_conv_update_tree", "gdn_recurrent_update_tree", "gdn_conv_recurrent_update_tree",
+        "cu_mul", "gdp_prep", "gdp_recurrent_update", "gdp_gated_norm",
         "all_reduce", "all_gather",
         "embed_lookup", "logits_gemm",
         "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp", "sample_topk",
@@ -2801,6 +2804,9 @@ TEST(op_vocabulary) {
         "vha_postmix", "vha_postmix_partial", "vha_postmix_finish", "hca_compress", "hca_attn",
         /* ERNIE-5.5 DSA & Sparse MLA ops. */
         "dsa_index_store", "dsa_token_score", "dsa_token_select", "mla_attn_sparse",
+        /* NemoChonk's sparse attention: the indexer's plain FP8 quantiser, the FP8 K|V row and
+         * the sparse MQA over per-row slots. */
+        "dsa_quant", "kv_store_fp8ds", "mqa_attn_sparse",
         /* GPT-OSS: alpha-scaled clamped SwiGLU with +1 up offset, and per-expert MoE bias. */
         "swiglu_oss", "moe_bias_add",
         /* Hy4-Flash ops. */
@@ -8705,6 +8711,469 @@ TEST(op_gdn_gated_rmsnorm) {
     CHECK_NEAR(o.at(1), 4.0f * sc * 0.5f, 1e-6);
 }
 
+TEST(op_cu_mul) {
+    T len(RAD_I32, {4}); len.n({5, 7, 10, 5});
+    T out(RAD_I32, {4});
+    CHECK_OK(run("cu_mul", A().t(len).t(out).i("M", 4).i("mult", 3)));
+    const int64_t want[4] = {0, 6, 15, 0};
+    for (int i = 0; i < 4; ++i) CHECK_EQ(out.iat(i), want[i]);
+}
+
+/* ================================================================== NemoChonk sparse attention
+ * The `*` layers' new ops (libref/ref_sdsa.cpp), hand cases for each op against
+ * nemochonk-ref/spec/attention.md. */
+
+/* dsa_quant: one power-of-two scale a row, ceil(amax / 448) from the f32 bits, no transform; a zero
+ * row is a zero scale and zero codes (floor 0), `floor` raises it; a [rows, k n] input reads as k
+ * rows each. */
+TEST(dsa_quant_is_pow2_e4m3_with_no_transform) {
+    const int64_t n = 8;
+    T x(RAD_BF16, {2, 2 * n}), q(RAD_F8E4M3, {4, n}), s(RAD_F32, {4, 1});
+    /* Row 0: amax 112 = 448/4 exactly, scale 0.25. Row 1: amax 3 -> 3/448 -> 2^-7. Row 2: zeros.
+     * Row 3: amax 0.5 -> 2^-9 (0.5/448 = 2^-9.8). */
+    const float r0[n] = { 112.0f, -56.0f, 1.0f, 0.3f, -0.1f, 7.0f, 0.0f, -112.0f };
+    const float r1[n] = { 3.0f, -1.5f, 0.75f, 0.01f, -2.0f, 1.0f, 0.5f, -0.25f };
+    const float r3[n] = { 0.5f, -0.25f, 0.125f, 0.1f, 0.0f, 0.3f, -0.5f, 0.2f };
+    for (int64_t d = 0; d < n; ++d) {
+        x.set(d, r0[d]);
+        x.set(n + d, r1[d]);
+        x.set(2 * n + d, 0.0f);
+        x.set(3 * n + d, r3[d]);
+    }
+    A a;
+    a.t(x).t(q).t(s).i("M", 4).i("n", n).s("dtype", "bf16");
+    REQUIRE_EQ(run("dsa_quant", a), RAD_OK);
+    CHECK_EQ(s.at(0), 0.25f);
+    CHECK_EQ(s.at(1), std::ldexp(1.0f, -7));
+    CHECK_EQ(s.at(2), 0.0f);
+    CHECK_EQ(s.at(3), std::ldexp(1.0f, -9));
+    const float* rows[4] = { r0, r1, nullptr, r3 };
+    for (int64_t r = 0; r < 4; ++r)
+        for (int64_t d = 0; d < n; ++d) {
+            const float xv = rows[r] ? round_dt(RAD_BF16, rows[r][d]) : 0.0f;
+            const float want = s.at(r) == 0.0f ? 0.0f
+                             : round_dt(RAD_F8E4M3, std::clamp(xv / s.at(r), -448.0f, 448.0f));
+            CHECK_EQ(q.at(r * n + d), want);
+        }
+    /* A floor above the zero row's amax gives it a scale and still zero codes. */
+    A f;
+    f.t(x).t(q).t(s).i("M", 4).i("n", n).s("dtype", "bf16").d("floor", 1e-4);
+    REQUIRE_EQ(run("dsa_quant", f), RAD_OK);
+    CHECK_EQ(s.at(2), std::ldexp(1.0f, -22));   /* 1e-4 / 448 = 2.2e-7 -> 2^-22 */
+    CHECK_EQ(q.at(2 * n), 0.0f);
+    A z;
+    z.t(x).t(q).t(s).i("M", 0).i("n", n).s("dtype", "bf16");
+    CHECK_EQ(run("dsa_quant", z), RAD_E_SHAPE);
+}
+
+/* kv_store_fp8ds: the 528-byte row of §5.1 at head_dim 256 -- K codes, V codes, then sK0 sK1 sV0
+ * sV1 -- each 128-group at its own power of two; an all-zero group is scale 0 and zero codes; a
+ * negative slot writes nothing. Read back through mqa_attn_sparse's fp8_ds path it is the dequantized
+ * value. */
+TEST(kv_store_fp8ds_writes_the_528_byte_row) {
+    const int64_t D = 256, bs = 2, pages = 2, row = 528;
+    T k(RAD_BF16, {3, D}), v(RAD_BF16, {3, D}), sm(RAD_I32, {3}), kv(RAD_U8, {pages, 1, bs, row});
+    std::memset(kv.mem.data(), 0xAB, kv.mem.size());
+    for (int64_t t = 0; t < 3; ++t)
+        for (int64_t d = 0; d < D; ++d) {
+            k.set(t * D + d, (d < 128 ? 0.01f : 3.0f) * (float)((d * 7 + t) % 11 - 5));
+            v.set(t * D + d, d < 128 ? 0.0f : 0.2f * (float)((d * 3 + t) % 9 - 4));
+        }
+    sm.n({3, -1, 0});
+    A a;
+    a.t(k).t(v).t(sm).t(kv).i("M", 3).i("head_dim", D).i("block_size", bs);
+    REQUIRE_EQ(run("kv_store_fp8ds", a), RAD_OK);
+    for (int64_t t : { 0, 2 }) {
+        const int64_t sl = sm.iat(t);
+        const uint8_t* rp = kv.mem.data() + sl * row;
+        float sc[4];
+        std::memcpy(sc, rp + 2 * D, 16);
+        CHECK_EQ(sc[0], std::ldexp(1.0f, -13));   /* amax bf16(0.05) / 448 = 2^-13.1 */
+        CHECK_EQ(sc[1], std::ldexp(1.0f, -4));    /* 15 / 448 = 2^-4.9 */
+        CHECK_EQ(sc[2], 0.0f);                    /* V's first half is all zero */
+        CHECK_EQ(sc[3], std::ldexp(1.0f, -9));    /* bf16(0.8) / 448 = 2^-9.1 */
+        for (int64_t d = 0; d < 2 * D; ++d) {
+            const T& src = d < D ? k : v;
+            const float xv = src.at(t * D + (d % D));
+            const float s = sc[d / 128];
+            const float want = s == 0.0f ? 0.0f
+                             : round_dt(RAD_F8E4M3, std::clamp(xv / s, -448.0f, 448.0f));
+            CHECK_EQ(rad_fp8e4m3_to_f32(rp[d]), want);
+        }
+    }
+    /* Slot 2 (page 1, offset 0) belonged to the padded row and is untouched. */
+    CHECK_EQ(kv.mem[(size_t)(2 * row)], 0xAB);
+}
+
+/* mqa_attn_sparse: every head attends the same one K/V head through the row's slots; -1 and
+ * out-of-range slots are skipped, length bounds the list, a row with no live slot is zero; q may be
+ * a column view of a fused q|k|v row. At f32 p is not rounded, so this is the plain softmax. */
+TEST(mqa_attn_sparse_is_a_softmax_over_the_selected_slots) {
+    const int64_t M = 3, H = 2, D = 4, bs = 2, pages = 3, W = H * D + 2 * D;
+    const float scale = 0.5f;
+    T qkv(RAD_F32, {M, W}), kv(RAD_F32, {pages, 1, bs, 2 * D});
+    T slots(RAD_I32, {M, 4}), len(RAD_I32, {M}), out(RAD_F32, {M, H, D});
+    for (int64_t i = 0; i < M * W; ++i) qkv.set(i, 0.1f * (float)((i * 5) % 13 - 6));
+    for (int64_t i = 0; i < pages * bs * 2 * D; ++i) kv.set(i, 0.07f * (float)((i * 3) % 17 - 8));
+    slots.n({ 4, -1, 1, 99,   5, 0, 2, 3,   -1, 1, 2, 3 });
+    len.n({ 4, 2, 1 });
+    T q(RAD_F32, {1});
+    q.t = qkv.t;
+    q.t.rank = 2;
+    q.t.shape[0] = M;
+    q.t.shape[1] = H * D;
+    q.t.stride[0] = W;
+    q.t.stride[1] = 1;
+    A a;
+    a.t(q).t(kv).t(slots).t(len).t(out).i("M", M).i("heads", H).i("head_dim", D)
+     .i("block_size", bs).d("scale", scale).s("dtype", "f32").s("kv_dtype", "f32");
+    REQUIRE_EQ(run("mqa_attn_sparse", a), RAD_OK);
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t h = 0; h < H; ++h) {
+            std::vector<int64_t> live;
+            for (int64_t k = 0; k < len.iat(r); ++k) {
+                const int64_t sl = slots.iat(r * 4 + k);
+                if (sl >= 0 && sl < pages * bs) live.push_back(sl);
+            }
+            double mx = -1e30, den = 0.0;
+            std::vector<double> lg;
+            for (int64_t sl : live) {
+                double dot = 0.0;
+                for (int64_t d = 0; d < D; ++d)
+                    dot += (double)qkv.at(r * W + h * D + d) * kv.at(sl * 2 * D + d);
+                lg.push_back(dot * scale);
+                mx = std::max(mx, lg.back());
+            }
+            for (int64_t d = 0; d < D; ++d) {
+                double acc = 0.0;
+                den = 0.0;
+                for (size_t i = 0; i < live.size(); ++i) {
+                    const double p = std::exp(lg[i] - mx);
+                    den += p;
+                    acc += p * kv.at(live[i] * 2 * D + D + d);
+                }
+                const double want = live.empty() ? 0.0 : acc / den;
+                CHECK_NEAR(out.at((r * H + h) * D + d), want, 2e-6);
+            }
+        }
+    CHECK_EQ(out.at((2 * H) * D), 0.0f);   /* row 2: its one listed slot is -1 */
+    A z;
+    z.t(q).t(kv).t(slots).t(len).t(out).i("M", 0).i("heads", H).i("head_dim", D)
+     .i("block_size", bs).d("scale", scale).s("dtype", "f32").s("kv_dtype", "f32");
+    CHECK_EQ(run("mqa_attn_sparse", z), RAD_E_SHAPE);
+}
+
+/* mqa_attn_sparse at bf16: §7 "Precision points" -- the numerator is Σ rd(p)·V with p rounded to
+ * bf16 before the PV product, the denominator the f32 Σ p. Each row attends two slots whose V rows
+ * are negatives of each other, and the logits sit a few thousandths apart, so the non-maximal p lies
+ * in (0.98, 1) off the bf16 grid (step 2^-8 there) and the output is (rd(p0) - rd(p1))·V0 / Σ p:
+ * a small difference the rounding of p moves by tens of percent, far beyond the bf16 output's ulp.
+ * One head has p = 0.99902, which rounds to 1, so its exact output is 0 where the unrounded form is
+ * not. The case checks that most outputs discriminate (the unrounded form misses by > 8
+ * tolerances) before checking the op at the rounded value. */
+TEST(mqa_attn_sparse_rounds_p_to_bf16_before_pv) {
+    const int64_t M = 2, H = 2, D = 4, bs = 4, pages = 1, S = 2;
+    const float scale = 0.0009765625f;   /* 2^-10: logit gaps of a few 1e-3 */
+    T q(RAD_BF16, {M, H, D}), kv(RAD_BF16, {pages, 1, bs, 2 * D});
+    T slots(RAD_I32, {M, S}), len(RAD_I32, {M}), out(RAD_BF16, {M, H, D});
+    /* K: small integers, so q.K and its scaling are exact in f32. */
+    const float kk[4][4] = { { 1, 0, 2, 0 }, { 3, 1, 0, 1 }, { 0, 5, 1, 2 }, { 7, 2, 3, 0 } };
+    /* V: tokens 0/1 and 2/3 are negatives of each other, bf16-exact. */
+    const float vv[4][4] = { { 1, -1, 0.5f, 2 }, { -1, 1, -0.5f, -2 },
+                             { 0.25f, -0.75f, 1, 0.5f }, { -0.25f, 0.75f, -1, -0.5f } };
+    for (int64_t t = 0; t < bs; ++t)
+        for (int64_t d = 0; d < D; ++d) {
+            kv.set(t * 2 * D + d, kk[t][d]);
+            kv.set(t * 2 * D + D + d, vv[t][d]);
+        }
+    for (int64_t i = 0; i < M * H * D; ++i) q.set(i, (float)((i * 3) % 5 + 1));
+    slots.n({ 0, 1,   2, 3 });
+    len.n({ 2, 2 });
+    A a;
+    a.t(q).t(kv).t(slots).t(len).t(out).i("M", M).i("heads", H).i("head_dim", D)
+     .i("block_size", bs).d("scale", scale).s("dtype", "bf16").s("kv_dtype", "bf16");
+    REQUIRE_EQ(run("mqa_attn_sparse", a), RAD_OK);
+    int discriminating = 0;
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t h = 0; h < H; ++h) {
+            float lg[S], mx = -1e30f;
+            for (int64_t k = 0; k < S; ++k) {
+                const int64_t sl = slots.iat(r * S + k);
+                float dot = 0.0f;
+                for (int64_t d = 0; d < D; ++d) dot += q.at((r * H + h) * D + d) * kk[sl][d];
+                lg[k] = dot * scale;
+                mx = std::max(mx, lg[k]);
+            }
+            for (int64_t d = 0; d < D; ++d) {
+                double den = 0.0, num_rd = 0.0, num_ex = 0.0;
+                for (int64_t k = 0; k < S; ++k) {
+                    const float p = std::exp(lg[k] - mx);
+                    const double v = vv[slots.iat(r * S + k)][d];
+                    den += p;
+                    num_rd += (double)round_dt(RAD_BF16, p) * v;
+                    num_ex += (double)p * v;
+                }
+                const double want = num_rd / den, plain = num_ex / den;
+                const double tol = std::ldexp(std::fabs(want), -8) + 1e-6;
+                CHECK_NEAR(out.at((r * H + h) * D + d), want, tol);
+                if (std::fabs(want - plain) > 8.0 * tol) ++discriminating;
+            }
+        }
+    /* Most outputs must tell rd(p) from p, or the case would not catch a dropped rounding. */
+    CHECK(discriminating >= 8);
+}
+
+TEST(op_gdp_prep) {
+    /* M=2, H=1, K=2, V=2, U=2, chunk=4, one sequence. q is written only at the last expanded
+     * row of each token, k/v/beta on every row, g is the raw -ln 2 at j=0 (0 at j=1) and its
+     * inclusive chunk cumsum over expanded rows. */
+    const int64_t M = 2, H = 1, K = 2, V = 2, U = 2, conv_dim = 10;
+    T x(RAD_F32, {M, conv_dim});
+    x.f({
+        3, 4,   1, 0,   0, 2,   5, 6,   7, 8,
+        0, 1,   2, 0,   1, 1,   1, 2,   3, 4,
+    });
+    T av(RAD_F32, {M, H}); av.f({0, 0});
+    T bv(RAD_F32, {M, H * U}); bv.f({0, 0, 0, 0});
+    T alog(RAD_F32, {H}); alog.f({0});
+    T dtb(RAD_F32, {H}); dtb.f({0});
+    T cu(RAD_I32, {2}); cu.n({0, 2});
+    T q(RAD_F32, {U * M, H * K}), k(RAD_F32, {U * M, H * K}), v(RAD_F32, {U * M, H * V});
+    T g(RAD_F32, {U * M, H}), beta(RAD_F32, {U * M, H});
+    A a; a.t(x).t(av).t(bv).t(alog).t(dtb).t(cu).t(q).t(k).t(v).t(g).t(beta)
+          .i("M", M).i("head_k", K).i("head_v", V).i("num_householder", U).i("chunk", 4);
+    CHECK_OK(run("gdp_prep", a));
+
+    const float q0 = 1.0f / std::sqrt(25.0f);
+    CHECK_NEAR(q.at(0), 0.0f, 0.0);
+    CHECK_NEAR(q.at(1), 0.0f, 0.0);
+    CHECK_NEAR(q.at(2), 3.0f * q0, 1e-6);
+    CHECK_NEAR(q.at(3), 4.0f * q0, 1e-6);
+    CHECK_NEAR(q.at(4), 0.0f, 0.0);
+    CHECK_NEAR(q.at(5), 0.0f, 0.0);
+    CHECK_NEAR(q.at(6), 0.0f, 1e-6);
+    CHECK_NEAR(q.at(7), 1.0f, 1e-6);
+
+    CHECK_NEAR(k.at(0), 1.0f, 1e-6); CHECK_NEAR(k.at(1), 0.0f, 1e-6);
+    CHECK_NEAR(k.at(2), 0.0f, 1e-6); CHECK_NEAR(k.at(3), 1.0f, 1e-6);
+    CHECK_NEAR(k.at(4), 1.0f, 1e-6); CHECK_NEAR(k.at(5), 0.0f, 1e-6);
+    CHECK_NEAR(k.at(6), 0.70710678f, 1e-6); CHECK_NEAR(k.at(7), 0.70710678f, 1e-6);
+
+    const float vwant[8] = {5, 6, 7, 8, 1, 2, 3, 4};
+    for (int i = 0; i < 8; ++i) CHECK_NEAR(v.at(i), vwant[i], 1e-6);
+    const float g0 = -0.69314718f;
+    const float gwant[4] = {g0, g0, 2 * g0, 2 * g0};
+    for (int i = 0; i < 4; ++i) CHECK_NEAR(g.at(i), gwant[i], 1e-6);
+    for (int i = 0; i < 4; ++i) CHECK_NEAR(beta.at(i), 0.5f, 1e-6);
+
+    /* lower_bound clamps the raw decay, and chunk=2 resets the cumsum every 2 expanded rows. */
+    T g2(RAD_F32, {U * M, H}), beta2(RAD_F32, {U * M, H});
+    T q2(RAD_F32, {U * M, H * K}), k2(RAD_F32, {U * M, H * K}), v2(RAD_F32, {U * M, H * V});
+    A a2; a2.t(x).t(av).t(bv).t(alog).t(dtb).t(cu).t(q2).t(k2).t(v2).t(g2).t(beta2)
+           .i("M", M).i("head_k", K).i("head_v", V).i("num_householder", U).i("chunk", 2)
+           .d("l2_eps", 1e-6).d("softplus_thr", 20.0).d("lower_bound", -0.1);
+    CHECK_OK(run("gdp_prep", a2));
+    const float gclamp[4] = {-0.1f, -0.1f, -0.1f, -0.1f};
+    for (int i = 0; i < 4; ++i) CHECK_NEAR(g2.at(i), gclamp[i], 1e-6);
+}
+
+TEST(op_gdp_recurrent_update) {
+    /* M=N=1, H=1, K=2, V=2, U=2, width=1, scale 0.5, g=-ln2, beta=0.5. Initial state
+     * [[0.5,0],[0,0.25]] decays to [[0.25,0],[0,0.125]], then two delta steps and o = S(0.5 q). */
+    const int64_t K = 2, V = 2, U = 2, conv_dim = 10;
+    T x(RAD_F32, {1, conv_dim});
+    x.f({3, 4,   1, 0,   0, 1,   2, 4,   6, 8});
+    T av(RAD_F32, {1, 1}); av.f({0});
+    T bv(RAD_F32, {1, 2}); bv.f({0, 0});
+    T alog(RAD_F32, {1}); alog.f({0});
+    T dtb(RAD_F32, {1}); dtb.f({0});
+    T state(RAD_F32, {1, 1, V, K});
+    state.f({0.5f, 0.0f, 0.0f, 0.25f});
+    T sidx(RAD_I32, {1, 1}); sidx.n({0});
+    T nacc(RAD_I32, {1}); nacc.n({1});
+    T cu(RAD_I32, {2}); cu.n({0, 1});
+    T o(RAD_F32, {1, 1 * V});
+    A a; a.t(x).t(av).t(bv).t(alog).t(dtb).t(state).t(sidx).t(nacc).t(cu).t(o)
+          .i("M", 1).i("head_k", K).i("head_v", V).i("num_householder", U).d("scale", 0.5)
+          .d("l2_eps", 1e-6).d("softplus_thr", 20.0);
+    CHECK_OK(run("gdp_recurrent_update", a));
+
+    CHECK_NEAR(o.at(0), 1.5375f, 1e-5);
+    CHECK_NEAR(o.at(1), 2.225f, 1e-5);
+    const float swant[4] = {1.125f, 3.0f, 2.0f, 4.0625f};
+    for (int i = 0; i < 4; ++i) CHECK_NEAR(state.at(i), swant[i], 1e-5);
+}
+
+/* gdp_recurrent_update's anchor form (rad_gdp_anchor.h) through a speculative decode: two
+ * sequences in one call each step, ragged verify windows, the drafts past each window's accepted
+ * prefix fed garbage inputs (a rejected draft is another token), num_accepted the previous step's
+ * acceptance. Every accepted row's output must be the one the per-candidate form gives when the
+ * same stream runs one token a step, so the state each window starts from is the accepted
+ * prefix's and no rejected token leaks into it. The first step replays the zeroed record block a
+ * fresh slot holds (the identity). At the release's head (K 128, V 64, U 3: 14 records a head). */
+TEST(op_gdp_recurrent_update_anchor) {
+    const int64_t H = 2, K = 128, V = 64, U = 3;
+    const int64_t conv_dim = H * (K + U * K + U * V);
+    REQUIRE_EQ(rad_gdp_anchor_rec(K, V, U), (int64_t)580);
+    REQUIRE_EQ(rad_gdp_anchor_tmax(K, V, U), (int64_t)14);
+    const int64_t P = 40;   /* positions of each sequence's true stream */
+    uint32_t rng = 0xA1C40u;
+    auto rnd = [&]() { return (float)((int)(lcg32(rng) >> 9) % 2001 - 1000) / 500.0f; };
+    struct Row { std::vector<float> x, a, b; };
+    auto draw = [&]() {
+        Row r;
+        r.x.resize((size_t)conv_dim);
+        r.a.resize((size_t)H);
+        r.b.resize((size_t)(H * U));
+        for (float& v : r.x) v = rnd();
+        for (float& v : r.a) v = rnd();
+        for (float& v : r.b) v = rnd();
+        return r;
+    };
+    std::vector<Row> truth[2];
+    for (int s = 0; s < 2; ++s)
+        for (int64_t p = 0; p < P; ++p) truth[s].push_back(draw());
+    std::vector<float> s0[2];
+    for (int s = 0; s < 2; ++s) {
+        s0[s].resize((size_t)(H * V * K));
+        for (float& v : s0[s]) v = 0.05f * rnd();
+    }
+    T alog(RAD_F32, {H}); alog.f({-0.5f, 0.25f});
+    T dtb(RAD_F32, {H}); dtb.f({0.1f, -0.3f});
+    auto params = [&](A& a) {
+        a.i("M", 16).i("head_k", K).i("head_v", V).i("num_householder", U)
+         .d("scale", 1.0 / std::sqrt((double)K)).d("l2_eps", 1e-6).d("softplus_thr", 20.0);
+    };
+
+    /* The reference: one token a step, per-candidate, one slot. */
+    std::vector<std::vector<float>> want[2];
+    for (int s = 0; s < 2; ++s) {
+        T st(RAD_F32, {1, H, V, K}); st.f(s0[s]);
+        for (int64_t p = 0; p < P; ++p) {
+            T x(RAD_F32, {1, conv_dim}); x.f(truth[s][(size_t)p].x);
+            T av(RAD_F32, {1, H}); av.f(truth[s][(size_t)p].a);
+            T bv(RAD_F32, {1, H * U}); bv.f(truth[s][(size_t)p].b);
+            T sidx(RAD_I32, {1, 1}); sidx.n({0});
+            T nacc(RAD_I32, {1}); nacc.n({1});
+            T cu(RAD_I32, {2}); cu.n({0, 1});
+            T o(RAD_F32, {1, H * V});
+            A a; a.t(x).t(av).t(bv).t(alog).t(dtb).t(st).t(sidx).t(nacc).t(cu).t(o);
+            params(a);
+            REQUIRE_OK(run("gdp_recurrent_update", a));
+            std::vector<float> r((size_t)(H * V));
+            for (int64_t i = 0; i < H * V; ++i) r[(size_t)i] = o.at(i);
+            want[s].push_back(r);
+        }
+    }
+
+    /* The anchor: slots 0/1 the sequences' anchors, 2/3 their records (the core's second copy,
+     * span 2 later), named as the core names them: three columns a copy. */
+    T sidx(RAD_I32, {2, 6}); sidx.n({0, 0, 0, 2, 2, 2, 1, 1, 1, 3, 3, 3});
+    /* {window, accepted} a step for each sequence: full acceptance, one, ragged, the widest. */
+    const int64_t plan[][4] = {
+        {4, 1, 2, 2}, {4, 4, 3, 1}, {2, 2, 4, 4}, {3, 1, 1, 1},
+        {4, 3, 14, 6}, {1, 1, 2, 1}, {14, 14, 3, 2}, {4, 2, 1, 1},
+    };
+    /* The plan under one state form: accepted rows checked, and how many differed. */
+    auto replay_plan = [&](const char* form, int64_t* checked, int64_t* differ, bool check) {
+        T st(RAD_F32, {4, H, V, K});
+        for (int s = 0; s < 2; ++s)
+            for (int64_t i = 0; i < H * V * K; ++i) st.set(s * H * V * K + i, s0[s][(size_t)i]);
+        int64_t cur[2] = {0, 0}, prev_acc[2] = {1, 1};
+        uint32_t keep_rng = rng;
+        rng = 0x5EEDu;   /* the rejected drafts' garbage: the same for both forms */
+        *checked = *differ = 0;
+        for (const auto& st_plan : plan) {
+            const int64_t w[2] = {st_plan[0], st_plan[2]}, acc[2] = {st_plan[1], st_plan[3]};
+            const int64_t M = w[0] + w[1];
+            T x(RAD_F32, {M, conv_dim}), av(RAD_F32, {M, H}), bv(RAD_F32, {M, H * U});
+            int64_t r = 0;
+            for (int s = 0; s < 2; ++s)
+                for (int64_t i = 0; i < w[s]; ++i, ++r) {
+                    const Row row = i < acc[s] && cur[s] + i < P ? truth[s][(size_t)(cur[s] + i)]
+                                                                 : draw();
+                    for (int64_t c = 0; c < conv_dim; ++c) x.set(r * conv_dim + c, row.x[(size_t)c]);
+                    for (int64_t c = 0; c < H; ++c) av.set(r * H + c, row.a[(size_t)c]);
+                    for (int64_t c = 0; c < H * U; ++c) bv.set(r * H * U + c, row.b[(size_t)c]);
+                }
+            T nacc(RAD_I32, {2}); nacc.n({prev_acc[0], prev_acc[1]});
+            T cu(RAD_I32, {3}); cu.n({0, w[0], M});
+            T o(RAD_F32, {M, H * V});
+            A a; a.t(x).t(av).t(bv).t(alog).t(dtb).t(st).t(sidx).t(nacc).t(cu).t(o)
+                  .s("state_form", form);
+            params(a);
+            CHECK_OK(run("gdp_recurrent_update", a));
+            r = 0;
+            for (int s = 0; s < 2; ++s) {
+                for (int64_t i = 0; i < w[s]; ++i, ++r) {
+                    if (i >= acc[s] || cur[s] + i >= P) continue;
+                    const std::vector<float>& ref = want[s][(size_t)(cur[s] + i)];
+                    bool same = true;
+                    for (int64_t e = 0; e < H * V; ++e) {
+                        const double tol = 1e-5 * std::max(1.0, (double)std::fabs(ref[(size_t)e]));
+                        if (check) CHECK_NEAR(o.at(r * H * V + e), ref[(size_t)e], tol);
+                        same = same && std::fabs(o.at(r * H * V + e) - ref[(size_t)e]) <= tol;
+                    }
+                    ++*checked;
+                    *differ += same ? 0 : 1;
+                }
+                cur[s] += acc[s];
+                prev_acc[s] = acc[s];
+            }
+        }
+        rng = keep_rng;
+    };
+    int64_t rows_checked = 0, rows_differ = 0;
+    replay_plan("anchor", &rows_checked, &rows_differ, true);
+    CHECK_EQ(rows_checked, (int64_t)46);
+    CHECK_EQ(rows_differ, (int64_t)0);
+    /* The control: per-candidate over the same six-column row writes candidates 0..2 onto one
+     * slot, so a step after a partial acceptance resumes from the wrong state -- the case must
+     * see it (the bug upstream #1394 measured before the anchor form). */
+    int64_t pc_checked = 0, pc_differ = 0;
+    replay_plan("per_candidate", &pc_checked, &pc_differ, false);
+    CHECK_EQ(pc_checked, (int64_t)46);
+    CHECK(pc_differ >= 10);
+
+    /* Refused before any write: a window past the record block, and a row without the record
+     * column. */
+    {
+        T st(RAD_F32, {4, H, V, K});
+        const int64_t M = 15;
+        T x(RAD_F32, {M, conv_dim}), av(RAD_F32, {M, H}), bv(RAD_F32, {M, H * U});
+        T nacc(RAD_I32, {1}); nacc.n({1});
+        T cu(RAD_I32, {2}); cu.n({0, M});
+        T o(RAD_F32, {M, H * V});
+        A a; a.t(x).t(av).t(bv).t(alog).t(dtb).t(st).t(sidx).t(nacc).t(cu).t(o)
+              .s("state_form", "anchor");
+        params(a);
+        CHECK_EQ(run("gdp_recurrent_update", a), (int)RAD_E_SHAPE);
+        T narrow(RAD_I32, {1, 3}); narrow.n({0, 0, 0});
+        T cu1(RAD_I32, {2}); cu1.n({0, 1});
+        A a2; a2.t(x).t(av).t(bv).t(alog).t(dtb).t(st).t(narrow).t(nacc).t(cu1).t(o)
+               .s("state_form", "anchor");
+        params(a2);
+        CHECK_EQ(run("gdp_recurrent_update", a2), (int)RAD_E_SHAPE);
+        A a3; a3.t(x).t(av).t(bv).t(alog).t(dtb).t(st).t(narrow).t(nacc).t(cu1).t(o)
+               .s("state_form", "per_token");
+        params(a3);
+        CHECK_EQ(run("gdp_recurrent_update", a3), (int)RAD_E_UNSUPPORTED);
+    }
+}
+
+TEST(op_gdp_gated_norm) {
+    /* M=1, heads=1, head_v=2, U=2: source row r=1 of x, silu(2) cancels with the RMS norm. */
+    T x(RAD_F32, {2, 1, 2}); x.f({99, 99, 3, 4});
+    T z(RAD_F32, {1, 2}); z.f({2, 2});
+    T w(RAD_F32, {2}); w.f({1, 2});
+    T o(RAD_F32, {1, 1, 2});
+    CHECK_OK(run("gdp_gated_norm", A().t(x).t(z).t(w).t(o)
+          .i("M", 1).i("heads", 1).i("head_v", 2).i("num_householder", 2).d("eps", 0.0)));
+    const float inv = 1.0f / std::sqrt(12.5f);
+    CHECK_NEAR(o.at(0), 3.0f * inv, 1e-6);
+    CHECK_NEAR(o.at(1), 8.0f * inv, 1e-6);
+}
+
 namespace {
 double logsig64(double x) {
     return x >= 0 ? -std::log1p(std::exp(-x)) : x - std::log1p(std::exp(x));
@@ -14276,11 +14745,19 @@ std::vector<Geo> geometries() {
                                        .i("block_size", 4).i("seqs", 2)),
         G("mla_attn_sparse", "M", 3, a.i("M", R).i("heads", 4).i("latent_dim", 16).i("rope_dim", 8)
                                       .i("block_size", 4).d("scale", 0.25).s("dtype", "bf16")),
+        G("dsa_quant", "M", 3, a.i("M", R).i("n", 8).s("dtype", "bf16")),
+        G("kv_store_fp8ds", "M", 3, a.i("M", R).i("head_dim", 128).i("block_size", 4)),
+        G("mqa_attn_sparse", "M", 3, a.i("M", R).i("heads", 4).i("head_dim", 16)
+                                      .i("block_size", 4).d("scale", 0.25).s("dtype", "bf16")),
         G("pool_rows", "M", 6, a.i("M", R).i("n", 8).i("k", 2).s("dtype", "f32")),
         G("pool_cols", "M", 6, a.i("M", R).i("n", 8).i("k", 2).s("dtype", "f32")),
         G("point_fourier", "M", 3, a.i("M", R).i("n", 3).i("freqs", 2).s("dtype", "f32")),
         G("relu", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("clamp", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
+        G("clamped_relu2", "M", 3, a.i("M", R).i("n", 8).d("scale", 1.0).s("dtype", "f32")),
+        G("wide_read", "M", 3, a.i("M", R).i("n", 8).i("hc", 2).s("dtype", "f32")),
+        G("wide_write", "M", 3, a.i("M", R).i("n", 8).i("hc", 2).d("max_forget", 0.5)
+                               .s("dtype", "f32")),
         G("conv2d", "M", 8, a.i("M", R).i("width", 4).i("cin", 2).i("cout", 3).i("kh", 3).i("kw", 3)
                             .i("stride", 2).i("pad", 1).s("dtype", "f32")),
         G("conv2d_unfold", "M", 8, a.i("M", R).i("width", 4).i("cin", 2).i("kh", 3).i("kw", 3)
@@ -14496,6 +14973,15 @@ std::vector<Geo> geometries() {
                                                         .i("head_v", 8).i("conv_width", 4)
                                                         .i("n_head_k", 1).i("n_head_v", 2)),
         G("gdn_gated_rmsnorm", "M", 3, a.i("M", R).i("channels", 8).d("eps", 1e-6).s("act", "silu")),
+        G("cu_mul", "M", 4, a.i("M", R).i("mult", 3)),
+        G("gdp_prep", "M", 2, a.i("M", R).i("head_k", 8).i("head_v", 4).i("num_householder", 3)
+                               .i("chunk", 4).i("n_head_k", 2).i("n_head_v", 2).i("n_seq", 2)),
+        G("gdp_recurrent_update", "M", 2, a.i("M", R).i("head_k", 8).i("head_v", 4)
+                                           .i("num_householder", 3).d("scale", 0.3535533905932738)
+                                           .i("n_head_k", 2).i("n_head_v", 2).i("n_seq", 2)
+                                           .i("width", 1).i("n_slots", 2)),
+        G("gdp_gated_norm", "M", 3, a.i("M", R).i("heads", 2).i("head_v", 8)
+                                    .i("num_householder", 3).d("eps", 1e-5)),
         G("rda_v_scale", "M", 3, a.i("M", R).i("heads", 2).i("head_v", 8).s("dtype", "bf16")),
         G("all_reduce", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")
                                      .i("exact", 1)),

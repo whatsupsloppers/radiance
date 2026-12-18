@@ -91,6 +91,29 @@ static const RadConstraint cGdnConvPrep[] = {
 static const RadConstraint cGdnConvUpdate[] = {
     C_EQ("conv_width", 4), C_EQ("head_k", 128), C_EQ("head_v", 128),
 };
+static const RadConstraint cCuMul[] = { C_GE("M", 1) };
+static const RadConstraint cWideRead[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 64), C_IN("dtype", "bf16 f16 f32"),
+};
+static const RadConstraint cWideWrite[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 64), C_IN("dtype", "bf16 f16 f32"),
+};
+static const RadConstraint cClampedRelu2[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16 f16 f32"),
+};
+static const RadConstraint cGdnChunkScanV64[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 64), C_EQ("chunk", 64),
+};
+static const RadConstraint cGdpPrep[] = {
+    C_GE("M", 1), C_GE("head_k", 1), C_GE("head_v", 1), C_GE("num_householder", 1),
+    C_GE("chunk", 1),
+};
+static const RadConstraint cGdpRecurrentUpdate[] = {
+    C_GE("M", 1), C_GE("head_k", 1), C_GE("head_v", 1), C_GE("num_householder", 1),
+};
+static const RadConstraint cGdpGatedNorm[] = {
+    C_GE("M", 1), C_GE("heads", 1), C_GE("head_v", 1), C_GE("num_householder", 1),
+};
 static const RadConstraint cDequantW4Bf16[] = {
     C_DIV("N", 16), C_DIV("K", 64), C_IN("dtype", "w4"),
 };
@@ -613,6 +636,54 @@ ROW_DEV_NOTUNE("gdn_gated_rmsnorm_h128_bf16", "gdn_gated_rmsnorm", "gdn",
     "128 channels per row, one 32-lane sub-warp per row; silu or sigmoid gate",
     "bf16 x / z / out, fp32 weight",
     GEN_PRIO_ONLY, cGdnGatedRmsNorm, gen_rad_gdn_gated_rmsnorm, nullptr, nullptr, nullptr, gen_shape_gdn_gated_rmsnorm, nullptr),
+
+ROW_DEV_NOTUNE("cu_mul_i32", "cu_mul", "gdn",
+    "expanded offsets from a token-level cu_seqlens: out[j] = mult * (len[j] - len[0])",
+    "i32 len and out, arbitrary pitch; one thread an element",
+    "i32",
+    GEN_PRIO_ONLY, cCuMul, gen_rad_cu_mul),
+
+ROW_DEV_NOTUNE("gdp_prep_bf16", "gdp_prep", "gdn",
+    "Gated DeltaProduct prefill preamble: expand rows, l2 norm q/k, gates, chunk-local cumsum",
+    "any M, H, head_k, head_v, num_householder, chunk; pitched x/a/b and q/k/v/g/beta outputs",
+    "bf16/f16/f32 x,a,b and q,k,v; f32 A_log, dt_bias, g, beta",
+    GEN_PRIO_ONLY, cGdpPrep, gen_rad_gdp_prep),
+
+ROW_DEV_NOTUNE("gdp_recurrent_update_f32state", "gdp_recurrent_update", "gdn",
+    "Gated DeltaProduct decode recurrence with householder state updates",
+    "any M, H, head_k, head_v, num_householder; f32 state [slots,H,V,K] at its own strides",
+    "bf16/f16/f32 x,a,b,o; f32 A_log, dt_bias, state",
+    GEN_PRIO_ONLY, cGdpRecurrentUpdate, gen_rad_gdp_recurrent_update),
+
+ROW_DEV_NOTUNE("gdp_gated_norm_bf16", "gdp_gated_norm", "gdn",
+    "Gated DeltaProduct gated RMS norm over expanded heads",
+    "any M, heads, head_v, num_householder; pitched x/z/o",
+    "bf16/f16/f32 x,z,w,o",
+    GEN_PRIO_ONLY, cGdpGatedNorm, gen_rad_gdp_gated_norm),
+
+ROW_DEV_NOTUNE("wide_read_bf16", "wide_read", "elem",
+    "wide residual read: sigmoid-gated sum over hc streams, factors rounded once to h's dtype",
+    "any rows and n; hc 1..64; h [rows, hc, n] or [rows, hc*n], x and logit at their own pitches",
+    "bf16/f16/f32 h, x and logit, f32 sum rounded once",
+    GEN_PRIO_ONLY, cWideRead, gen_rad_wide_read, nullptr, nullptr, nullptr, gen_shape_wide_read),
+
+ROW_DEV_NOTUNE("wide_write_bf16", "wide_write", "elem",
+    "wide residual write: retention decay of h plus write-gated update, in place",
+    "any rows and n; hc 1..64; h [rows, hc, n] or [rows, hc*n], update and logits at their own pitches",
+    "bf16/f16/f32 h, update and logits, f32 arithmetic rounded once",
+    GEN_PRIO_ONLY, cWideWrite, gen_rad_wide_write, nullptr, nullptr, nullptr, gen_shape_wide_write),
+
+ROW_DEV_NOTUNE("clamped_relu2_bf16", "clamped_relu2", "elem",
+    "y = relu(scale * tanh(x / scale))^2, or plain relu(x)^2 at scale <= 0",
+    "any rows and n; pitched x and y",
+    "bf16/f16/f32 in and out, f32 arithmetic rounded once",
+    GEN_PRIO_ONLY, cClampedRelu2, gen_rad_clamped_relu2, nullptr, nullptr, nullptr, gen_shape_unary),
+
+ROW_DEV_NOTUNE("gdn_chunk_scan_k128_v64_c64_bf16", "gdn_chunk_scan", "gdn",
+    "gated delta chunked scan for GDP: head_k 128, head_v 64, chunk 64; gfx12: bf16 WMMA on split (hi+lo) operands, state in accumulators, four 16-column workgroups per (sequence, head); elsewhere f32 with the state in LDS",
+    "head_k 128, head_v 64, chunk 64; contiguous bf16 q/k/v/A/o and f32 g/beta; state f32 or f16 with strides",
+    "bf16 q/k/v/A/o, f32 g/beta, f32 or f16 state, i32 cu/state_idx",
+    GEN_PRIO_ONLY, cGdnChunkScanV64, gen_rad_gdn_chunk_scan_v64),
 
 ROW_DEV_NOTUNE("dequant_w4_bf16", "dequant_w4", "gemm",
     "packed 4-bit weight back to row-major bf16, undoing the fragment order",

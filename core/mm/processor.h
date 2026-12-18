@@ -83,6 +83,10 @@ enum class Kind { Image, Video, Audio };
  *           to patch * merge; PIL bicubic and CLIP normalization. Raster (channel, y, x) patches;
  *           image placeholders per merged grid row, each followed by IMG_BREAK (last: IMG_END).
  *           Every token has ordinary 1-D positions, and separators retain their token embedding.
+ *           Mistral's native releases (params.json `vision_encoder`, NemoChonk) take mistral_common's
+ *           rule instead: sides capped at max_image_size rounding half-to-even, ceiled to whole
+ *           merged patches, alpha over white, OpenCV INTER_AREA on float RGB, then
+ *           (v / 255 - CLIP mean) / CLIP std rounded to bf16 (pixtral_mistral_common).
  *   Radio   NVIDIA's Nemotron-H Omni with C-RADIO: a picture becomes one tile whose patch grid
  *           falls between min_num_patches and max_num_patches, aspect ratio kept and both sides
  *           even (the pixel shuffle's factor), resized with torch's antialiased bicubic on float
@@ -181,6 +185,12 @@ struct VisionConfig {
     /* Pixtral: resize within this longest edge, then round each side up to patch * merge.
      * Its image rows are separated by real vocabulary tokens, without an opening marker. */
     int32_t pixtral_longest_edge = 0, tok_break = -1;
+    /* Pixtral as mistral_common's ImageEncoder sizes and resamples it (Mistral's native releases,
+     * params.json + tekken.json: NemoChonk), not as Transformers' PixtralImageProcessor: the
+     * capped sides round half-to-even instead of flooring, alpha is composited onto white, and
+     * the resize is OpenCV's INTER_AREA on float pixels (mistral_common >= 2.0.0rc1;
+     * tokens/tokenizers/image.py, transform_image) instead of PIL bicubic on bytes. */
+    bool pixtral_mistral_common = false;
     std::string image_break_token = "[IMG_BREAK]", image_end_token = "[IMG_END]";
 
     /* Deployment bounds, not the checkpoint's. `max_patches` is the encoder's pass size: an image
@@ -521,6 +531,7 @@ private:
                            std::string* why) const;
     int image_glm5next(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
+    int image_pixtral_mistral(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_deepseek41(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_radio(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_muse(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
@@ -602,6 +613,9 @@ void resize_bicubic_aa_f32(const Frame& in, int32_t w, int32_t h, std::vector<fl
 /* PIL's antialiased bicubic resample of packed RGB, bit for bit: fixed-point coefficients, a
  * horizontal pass into an 8-bit intermediate and then a vertical one. */
 void resize_bicubic(const Frame& in, int32_t w, int32_t h, Frame* out);
+/* OpenCV's cv2.resize(..., INTER_AREA) on the picture as float32 RGB, [h, w, 3] floats
+ * (mistral_common's transform_image; processor.cpp says which of OpenCV's three paths runs). */
+void resize_area_cv(const Frame& in, int32_t w, int32_t h, std::vector<float>* out);
 /* ...and torchvision's on a uint8 tensor (ATen's CPU kernel), which is the same filter with the
  * coefficients at the most precision 16 bits hold, chosen per axis, rather than PIL's 22. */
 void resize_bicubic_torch(const Frame& in, int32_t w, int32_t h, Frame* out);

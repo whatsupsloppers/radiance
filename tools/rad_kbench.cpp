@@ -2678,8 +2678,10 @@ int main(int argc, char** argv) {
         return (end && end != s) ? (int64_t)p : d;
     };
     ShapeCtx sctx;
-    sctx.n_head_k = ms("linear_num_key_heads",   ms("qwen35.ssm.group_count", 0));
-    sctx.n_head_v = ms("linear_num_value_heads", ms("qwen35.ssm.time_step_rank", 0));
+    sctx.n_head_k = ms("linear_num_key_heads",   ms("qwen35.ssm.group_count",
+                                                     ms("nemochonk.gdp_heads", 0)));
+    sctx.n_head_v = ms("linear_num_value_heads", ms("qwen35.ssm.time_step_rank",
+                                                     ms("nemochonk.gdp_heads", 0)));
     sctx.n_seq    = 1;
     RAD_DEBUG("gdn head counts from the container: n_head_k=%lld n_head_v=%lld",
               (long long)sctx.n_head_k, (long long)sctx.n_head_v);

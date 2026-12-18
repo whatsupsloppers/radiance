@@ -1,0 +1,186 @@
+{#- Mistral 5 Nano (Nemochonk): tekken v15 instruct format, matched to mistral_common 1.13.1
+    encode_chat_completion. Layout:
+      <s>[SYSTEM_PROMPT]..[/SYSTEM_PROMPT]*  [AVAILABLE_TOOLS][..][/AVAILABLE_TOOLS]
+      [MODEL_SETTINGS]{"reasoning_effort": "low|high|max"}[/MODEL_SETTINGS]
+      turns: [INST]user[/INST]  (consecutive users joined by a blank line)
+             [THINK]reasoning[/THINK]content[TOOL_CALLS]name[ARGS]{json}...</s>
+             [TOOL_RESULTS]result[/TOOL_RESULTS]
+    The model always opens its reply with [THINK]; "low" is the least it reasons.
+    Images (Pixtral tower): the server replaces each image part with its media marker <__media__>
+    and hands the template the message as one string; the marker is later expanded to the
+    picture's [IMG]..[IMG_BREAK]..[IMG_END] run. A user run or tool result that carries a marker
+    (or a typed image / image_url / media_marker part) is rendered as mistral_common >= 2.0
+    renders chunks (InstructRequestNormalizerV15 + InstructTokenizerV13/V15): consecutive user
+    messages are aggregated, text from different messages joined by a blank line only while no
+    image stands between them, empty text dropped, and a message whose content is text followed
+    by one trailing image puts the image first (_maybe_put_image_first). A conversation with no
+    image renders exactly as before. -#}
+{%- macro text(c) -%}
+    {%- if c is none -%}
+    {%- elif c is string -%}{{- c -}}
+    {%- else -%}
+        {%- for p in c -%}
+            {%- if p is string -%}{{- p -}}
+            {%- elif p.type is defined and p.type == 'text' -%}{{- p.text -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{#- Whether content carries a picture: the server's marker in a string, or a typed image part. -#}
+{%- macro has_media(c) -%}
+    {%- if c is string -%}
+        {%- if '<__media__>' in c -%}1{%- endif -%}
+    {%- elif c is not none -%}
+        {%- for p in c -%}
+            {%- if p is not string and p.type is defined and p.type in ['image', 'image_url', 'input_image', 'media_marker'] -%}1{%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{#- The contents of one aggregated message (a user run, or one tool result) as mistral_common
+    chunks: text coalesced (a blank line between messages, nothing within one), an image flushing
+    the pending text, then the image-first rule; images render as the media marker. -#}
+{%- macro media_chunks(contents) -%}
+    {%- set na = namespace(out=[], cur='', has=false, sep=false) -%}
+    {%- for c in contents -%}
+        {%- set na.sep = na.has -%}
+        {%- set ns_p = namespace(parts=[]) -%}
+        {%- if c is string -%}
+            {%- set pieces = c.split('<__media__>') -%}
+            {%- for piece in pieces -%}
+                {%- if not loop.first -%}{%- set ns_p.parts = ns_p.parts + [{'img': true}] -%}{%- endif -%}
+                {%- set ns_p.parts = ns_p.parts + [{'img': false, 'text': piece}] -%}
+            {%- endfor -%}
+        {%- elif c is not none -%}
+            {%- for p in c -%}
+                {%- if p is string -%}
+                    {%- set ns_p.parts = ns_p.parts + [{'img': false, 'text': p}] -%}
+                {%- elif p.type is defined and p.type == 'text' -%}
+                    {%- set ns_p.parts = ns_p.parts + [{'img': false, 'text': p.text}] -%}
+                {%- elif p.type is defined and p.type in ['image', 'image_url', 'input_image', 'media_marker'] -%}
+                    {%- set ns_p.parts = ns_p.parts + [{'img': true}] -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {%- for q in ns_p.parts -%}
+            {%- if q.img -%}
+                {%- if na.has -%}
+                    {%- set na.out = na.out + [{'img': false, 'text': na.cur}] -%}
+                    {%- set na.cur = '' -%}
+                    {%- set na.has = false -%}
+                {%- endif -%}
+                {%- set na.out = na.out + [{'img': true}] -%}
+            {%- elif q.text is string and q.text != '' -%}
+                {%- if na.has and na.sep -%}
+                    {%- set na.cur = na.cur + '\n\n' + q.text -%}
+                {%- else -%}
+                    {%- set na.cur = na.cur + q.text -%}
+                {%- endif -%}
+                {%- set na.has = true -%}
+                {%- set na.sep = false -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endfor -%}
+    {%- if na.has -%}{%- set na.out = na.out + [{'img': false, 'text': na.cur}] -%}{%- endif -%}
+    {%- set nf = namespace(texts=[], last=none) -%}
+    {%- for ch in na.out -%}
+        {%- if loop.last and ch.img and na.out | length >= 2 -%}
+            {%- set nf.last = ch -%}
+        {%- elif not ch.img -%}
+            {%- set nf.texts = nf.texts + [ch] -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {%- if nf.last is not none and (nf.texts | length) == (na.out | length) - 1 -%}
+        {{- '<__media__>' -}}
+        {%- for ch in nf.texts -%}{{- ch.text -}}{%- endfor -%}
+    {%- else -%}
+        {%- for ch in na.out -%}
+            {%- if ch.img -%}{{- '<__media__>' -}}{%- else -%}{{- ch.text -}}{%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- set n = messages | length -%}
+{%- set ns = namespace(start=0) -%}
+{%- for m in messages -%}
+    {%- if m.role == 'system' and loop.index0 == ns.start -%}
+        {%- set ns.start = ns.start + 1 -%}
+    {%- endif -%}
+{%- endfor -%}
+{{- bos_token if bos_token is defined else '<s>' -}}
+{%- for i in range(ns.start) -%}
+    {{- '[SYSTEM_PROMPT]' + text(messages[i].content) + '[/SYSTEM_PROMPT]' -}}
+{%- endfor -%}
+{%- if tools is defined and tools -%}
+    {{- '[AVAILABLE_TOOLS][' -}}
+    {%- for t in tools -%}
+        {%- set f = t.function if t.function is defined else t -%}
+        {{- ', ' if not loop.first else '' -}}
+        {{- '{"type": "function", "function": {"name": ' + (f.name | tojson) -}}
+        {{- ', "description": ' + ((f.description if f.description is defined and f.description is not none else '') | tojson) -}}
+        {{- ', "parameters": ' + ((f.parameters if f.parameters is defined and f.parameters is not none else {}) | tojson) + '}}' -}}
+    {%- endfor -%}
+    {{- '][/AVAILABLE_TOOLS]' -}}
+{%- endif -%}
+{%- set eff = 'high' -%}
+{%- if enable_thinking is defined and enable_thinking == false -%}{%- set eff = 'low' -%}{%- endif -%}
+{%- if reasoning_effort is defined and reasoning_effort in ['low', 'high', 'max'] -%}{%- set eff = reasoning_effort -%}{%- endif -%}
+{{- '[MODEL_SETTINGS]{"reasoning_effort": "' + eff + '"}[/MODEL_SETTINGS]' -}}
+{%- set ns_img = namespace(skip=0) -%}
+{%- for i in range(ns.start, n) -%}
+    {%- set m = messages[i] -%}
+    {%- set prev = messages[i - 1].role if i > ns.start else '' -%}
+    {%- set nxt = messages[i + 1].role if i + 1 < n else '' -%}
+    {%- if m.role == 'user' and prev != 'user' -%}
+        {#- A user run that carries an image is rendered whole at its first message. -#}
+        {%- set ns_run = namespace(open=true, contents=[], media=false) -%}
+        {%- for j in range(i, n) -%}
+            {%- if ns_run.open and messages[j].role == 'user' -%}
+                {%- set ns_run.contents = ns_run.contents + [messages[j].content] -%}
+                {%- if has_media(messages[j].content) != '' -%}{%- set ns_run.media = true -%}{%- endif -%}
+            {%- else -%}
+                {%- set ns_run.open = false -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if ns_run.media -%}
+            {%- set ns_img.skip = i + (ns_run.contents | length) -%}
+            {{- '[INST]' + media_chunks(ns_run.contents) + '[/INST]' -}}
+        {%- endif -%}
+    {%- endif -%}
+    {%- if m.role == 'user' and i < ns_img.skip -%}
+    {%- elif m.role == 'user' -%}
+        {{- '[INST]' if prev != 'user' else '\n\n' -}}
+        {{- text(m.content) -}}
+        {{- '[/INST]' if nxt != 'user' else '' -}}
+    {%- elif m.role == 'assistant' -%}
+        {#- llama.cpp's Mistral handler hands reasoning over as a {"type": "thinking"} block ahead
+            of the text blocks (and drops reasoning_content); both shapes render [THINK]..[/THINK]. -#}
+        {%- if m.reasoning_content is defined and m.reasoning_content -%}
+            {{- '[THINK]' + m.reasoning_content + '[/THINK]' -}}
+        {%- endif -%}
+        {%- if m.content is string or m.content is none -%}
+            {{- text(m.content) -}}
+        {%- else -%}
+            {%- for p in m.content -%}
+                {%- if p is string -%}{{- p -}}
+                {%- elif p.type is defined and p.type == 'thinking' -%}{{- '[THINK]' + p.thinking + '[/THINK]' -}}
+                {%- elif p.type is defined and p.type == 'text' -%}{{- p.text -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {%- if m.tool_calls is defined and m.tool_calls -%}
+            {%- for tc in m.tool_calls -%}
+                {%- set f = tc.function if tc.function is defined else tc -%}
+                {{- '[TOOL_CALLS]' + f.name + '[ARGS]' -}}
+                {{- f.arguments if f.arguments is string else (f.arguments | tojson) -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {%- if not (i + 1 == n and add_generation_prompt is defined and not add_generation_prompt) -%}
+            {{- '</s>' -}}
+        {%- endif -%}
+    {%- elif m.role == 'tool' and has_media(m.content) != '' -%}
+        {{- '[TOOL_RESULTS]' + media_chunks([m.content]) + '[/TOOL_RESULTS]' -}}
+    {%- elif m.role == 'tool' -%}
+        {{- '[TOOL_RESULTS]' + text(m.content) + '[/TOOL_RESULTS]' -}}
+    {%- elif m.role == 'system' -%}
+        {{- '[SYSTEM_PROMPT]' + text(m.content) + '[/SYSTEM_PROMPT]' -}}
+    {%- endif -%}
+{%- endfor -%}

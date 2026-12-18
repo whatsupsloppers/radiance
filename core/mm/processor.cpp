@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -262,6 +263,43 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
 
     const char* vmt = rad_meta_gets(&m, "vision_config.model_type", "");
     const char* mt  = rad_meta_gets(&m, "model_type", "");
+
+    /* (From hazyumps' NemoChonk port, upstream PR #1394.)
+     * Pixtral in Mistral's native release (params.json's `vision_encoder` block, flattened by
+     * meta_from_params_json; NemoChonk's mistrallarge5): mistral_common's ImageEncoder is the
+     * processor (nemochonk-ref spec mtp_vision_io.md §2.6), its geometry tekken.json's `image`
+     * section, which repeats vision_encoder's patch_size / max_image_size / spatial_merge_size.
+     * The placeholder ids are the block's own; the spellings are tekken's. The `nemochonk`
+     * plugin's containers carry the same block through a staging config.json (model_type
+     * nemochonk, prep_meta.py copies params.json's `vision_encoder` verbatim). */
+    if ((!std::strcmp(rad_meta_gets(&m, "mistral.params_json", ""), "1") ||
+         !std::strcmp(mt, "nemochonk")) &&
+        rad_meta_geti(&m, "vision_encoder.hidden_size", 0) > 0) {
+        family = Family::Pixtral;
+        pixtral_mistral_common = true;
+        patch = (int32_t)rad_meta_geti(&m, "vision_encoder.patch_size", 0);
+        merge = (int32_t)rad_meta_geti(&m, "vision_encoder.spatial_merge_size", 0);
+        temporal = 1;
+        if (patch != 14 || merge != 2)
+            return fail(RAD_E_UNSUPPORTED, "Mistral's Pixtral processor is served for patch 14 "
+                                           "and merge 2");
+        pixtral_longest_edge = (int32_t)rad_meta_geti(
+            &m, "vision_encoder.max_image_size",
+            rad_meta_geti(&m, "vision_encoder.image_size", 0));
+        tok_image = (int32_t)rad_meta_geti(&m, "vision_encoder.image_token_id", -1);
+        image_token = "[IMG]";
+        image_break_token = "[IMG_BREAK]";
+        image_end_token = "[IMG_END]";
+        /* mistral_common's DATASET_MEAN / DATASET_STD, the CLIP statistics. */
+        for (int i = 0; i < 3; ++i) {
+            mean[i] = kClipMean[i];
+            stdv[i] = kClipStd[i];
+        }
+        const int64_t f2 = (int64_t)factor() * factor();
+        const int64_t cap = (int64_t)pixtral_longest_edge * pixtral_longest_edge;
+        set_bands(f2, cap, f2, cap);
+        return check(why);
+    }
 
     /* Pixtral (Mistral3 / Ministral3) has a compound match predicate. */
     if (!std::strcmp(mt, "mistral3") &&
@@ -2422,6 +2460,7 @@ int Processor::image_glm5next(const Frame& f, std::shared_ptr<Item>* out, std::s
 int Processor::image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const {
     const VisionConfig& c = cfg_;
     RAD_TRY(check_rgb_frame(c, f, out, "Pixtral", why));
+    if (c.pixtral_mistral_common) return image_pixtral_mistral(f, out, why);
     const double ratio =
         std::max((double)f.h / c.pixtral_longest_edge, (double)f.w / c.pixtral_longest_edge);
     int64_t h = f.h, w = f.w;
@@ -2447,6 +2486,168 @@ int Processor::image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::st
             lut[ch][v] = rad_f32_to_bf16((scaled - c.mean[ch]) / c.stdv[ch]);
         }
     pack_raster_patches(resized, c.patch, lut, it.get());
+    it->seg_at.push_back(0);
+    for (int y = 0; y < it->rows_h; ++y) {
+        for (int x = 0; x < it->rows_w; ++x) {
+            it->row_tokens.push_back((int32_t)it->expand.size());
+            it->expand.push_back(c.tok_image);
+        }
+        it->expand.push_back(y + 1 == it->rows_h ? c.tok_end : c.tok_break);
+    }
+    content_key(*it, &it->key_hi, &it->key_lo);
+    *out = std::move(it);
+    return RAD_OK;
+}
+
+/* OpenCV's cv2.resize(src_f32, (dw, dh), interpolation=INTER_AREA) on an 8-bit RGB picture
+ * converted to float, as mistral_common's transform_image calls it (modules/imgproc/src/resize.cpp,
+ * hal::resize): an unchanged size copies; when neither side grows it is the true area average
+ * (resizeAreaFast_ for whole-number factors, else computeResizeAreaTab's fractional cells);
+ * otherwise it is OpenCV's linear emulation of area (sx = floor(dx * scale), fx = (dx + 1) -
+ * (sx + 1) / scale wrapped into [0, 1), edges clamped). Float arithmetic in OpenCV's order, so
+ * the result matches to float rounding. `out` is [dh, dw, 3]. */
+void resize_area_cv(const Frame& src, int32_t dw, int32_t dh, std::vector<float>* out) {
+    const int32_t sw = src.w, sh = src.h;
+    out->assign((size_t)dw * dh * 3, 0.0f);
+    float* d = out->data();
+    auto S = [&](int64_t y, int64_t x, int c) {
+        return (float)src.rgb[((size_t)y * sw + (size_t)x) * 3 + c];
+    };
+    if (sw == dw && sh == dh) {
+        for (size_t i = 0; i < out->size(); ++i) d[i] = (float)src.rgb[i];
+        return;
+    }
+    const double inv_x = (double)dw / sw, inv_y = (double)dh / sh;
+    const double scale_x = 1. / inv_x, scale_y = 1. / inv_y;
+    const int iscale_x = (int)std::lround(scale_x), iscale_y = (int)std::lround(scale_y);
+    const bool fast = std::abs(scale_x - iscale_x) < DBL_EPSILON &&
+                      std::abs(scale_y - iscale_y) < DBL_EPSILON;
+    if (scale_x >= 1 && scale_y >= 1) {
+        if (fast) {
+            const float k = 1.f / (float)(iscale_x * iscale_y);
+            for (int32_t y = 0; y < dh; ++y)
+                for (int32_t x = 0; x < dw; ++x)
+                    for (int c = 0; c < 3; ++c) {
+                        float sum = 0;
+                        for (int sy = 0; sy < iscale_y; ++sy)
+                            for (int sx = 0; sx < iscale_x; ++sx)
+                                sum += S((int64_t)y * iscale_y + sy, (int64_t)x * iscale_x + sx, c);
+                        d[((size_t)y * dw + x) * 3 + c] = sum * k;
+                    }
+            return;
+        }
+        struct Tab { int di, si; float alpha; };
+        auto tab = [](int ssize, int dsize, double scale) {
+            std::vector<Tab> t;
+            for (int dx = 0; dx < dsize; ++dx) {
+                const double fsx1 = dx * scale, fsx2 = fsx1 + scale;
+                const double cell = std::min(scale, ssize - fsx1);
+                int sx1 = (int)std::ceil(fsx1), sx2 = (int)std::floor(fsx2);
+                sx2 = std::min(sx2, ssize - 1);
+                sx1 = std::min(sx1, sx2);
+                if (sx1 - fsx1 > 1e-3) t.push_back({dx, sx1 - 1, (float)((sx1 - fsx1) / cell)});
+                for (int sx = sx1; sx < sx2; ++sx) t.push_back({dx, sx, (float)(1.0 / cell)});
+                if (fsx2 - sx2 > 1e-3)
+                    t.push_back({dx, sx2, (float)(std::min(std::min(fsx2 - sx2, 1.), cell) / cell)});
+            }
+            return t;
+        };
+        const std::vector<Tab> xt = tab(sw, dw, scale_x), yt = tab(sh, dh, scale_y);
+        std::vector<float> row((size_t)dw * 3), acc((size_t)dw * 3);
+        size_t k = 0;
+        for (int32_t dy = 0; dy < dh; ++dy) {
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            for (; k < yt.size() && yt[k].di == dy; ++k) {
+                std::fill(row.begin(), row.end(), 0.0f);
+                for (const Tab& t : xt)
+                    for (int c = 0; c < 3; ++c)
+                        row[(size_t)t.di * 3 + c] += S(yt[k].si, t.si, c) * t.alpha;
+                const float beta = yt[k].alpha;
+                for (size_t i = 0; i < acc.size(); ++i) acc[i] += beta * row[i];
+            }
+            std::copy(acc.begin(), acc.end(), d + (size_t)dy * dw * 3);
+        }
+        return;
+    }
+    /* Some side grows: the linear emulation, coefficients per axis in float as OpenCV keeps them. */
+    auto coeffs = [](int ssize, int dsize, double scale, double inv, std::vector<int>* ofs,
+                     std::vector<float>* f) {
+        ofs->resize((size_t)dsize);
+        f->resize((size_t)dsize);
+        for (int dx = 0; dx < dsize; ++dx) {
+            int sx = (int)std::floor(dx * scale);
+            float fx = (float)((dx + 1) - (sx + 1) * inv);
+            fx = fx <= 0 ? 0.f : fx - (float)std::floor(fx);
+            if (sx >= ssize - 1) { fx = 0; sx = ssize - 1; }
+            (*ofs)[(size_t)dx] = sx;
+            (*f)[(size_t)dx] = fx;
+        }
+    };
+    std::vector<int> xo, yo;
+    std::vector<float> xf, yf;
+    coeffs(sw, dw, scale_x, inv_x, &xo, &xf);
+    coeffs(sh, dh, scale_y, inv_y, &yo, &yf);
+    std::vector<float> r0((size_t)dw * 3), r1((size_t)dw * 3);
+    auto hrow = [&](int64_t sy, std::vector<float>& r) {
+        for (int32_t x = 0; x < dw; ++x) {
+            const int sx = xo[(size_t)x];
+            const float a1 = xf[(size_t)x], a0 = 1.f - a1;
+            for (int c = 0; c < 3; ++c)
+                r[(size_t)x * 3 + c] = sx + 1 < sw ? S(sy, sx, c) * a0 + S(sy, sx + 1, c) * a1
+                                                   : S(sy, sx, c) * a0;
+        }
+    };
+    for (int32_t y = 0; y < dh; ++y) {
+        const int sy = yo[(size_t)y];
+        const float b1 = yf[(size_t)y], b0 = 1.f - b1;
+        hrow(std::min(sy, sh - 1), r0);
+        hrow(std::min(sy + 1, sh - 1), r1);
+        for (size_t i = 0; i < r0.size(); ++i)
+            d[(size_t)y * dw * 3 + i] = r0[i] * b0 + r1[i] * b1;
+    }
+}
+
+/* mistral_common's ImageEncoder (>= 2.0.0rc1, tokens/tokenizers/image.py): a picture over
+ * max_image_size on either side is scaled by the larger ratio with Python's round (half to even,
+ * at least 1 pixel); each side then ceils to whole merged patches, the picture is resized there
+ * with resize_area_cv, and every value is (v / 255 - mean) / std in float32, rounded to bf16.
+ * Placeholders as image_pixtral's: [IMG] x cols then [IMG_BREAK] per merged row, the last break
+ * [IMG_END]. */
+int Processor::image_pixtral_mistral(const Frame& f, std::shared_ptr<Item>* out,
+                                     std::string* why) const {
+    const VisionConfig& c = cfg_;
+    int64_t w = f.w, h = f.h;
+    const double ratio = std::max((double)h / c.pixtral_longest_edge,
+                                  (double)w / c.pixtral_longest_edge);
+    if (ratio > 1) {
+        w = std::max<int64_t>((int64_t)std::nearbyint((double)w / ratio), 1);
+        h = std::max<int64_t>((int64_t)std::nearbyint((double)h / ratio), 1);
+    }
+    const int64_t factor = c.factor();
+    w = ((w - 1) / factor + 1) * factor;
+    h = ((h - 1) / factor + 1) * factor;
+    if (h <= 0 || w <= 0 || (h / c.patch) * (w / c.patch) > c.max_patches) {
+        if (why) *why = "Pixtral image is empty after resize or exceeds one encoder pass";
+        return RAD_E_INVAL;
+    }
+    std::vector<float> px;
+    resize_area_cv(f, (int32_t)w, (int32_t)h, &px);
+    auto it = make_grid_item(c, Kind::Image, 1, (int32_t)(h / c.patch), (int32_t)(w / c.patch),
+                             /*rope_1d=*/true, /*raster=*/true);
+    const int32_t P = c.patch;
+    const int64_t raw = 3LL * P * P, tail = it->patch_dim - raw;
+    it->pixels.assign((size_t)it->n_patch * (size_t)it->patch_dim, 0);
+    uint16_t* dst = it->pixels.data();
+    for (int py = 0; py < it->grid_h; ++py)
+        for (int pxi = 0; pxi < it->grid_w; ++pxi) {
+            for (int ch = 0; ch < 3; ++ch)
+                for (int y = 0; y < P; ++y)
+                    for (int x = 0; x < P; ++x) {
+                        const float v = px[((size_t)(py * P + y) * w + pxi * P + x) * 3 + ch];
+                        *dst++ = rad_f32_to_bf16((v / 255.0f - c.mean[ch]) / c.stdv[ch]);
+                    }
+            dst += tail;
+        }
     it->seg_at.push_back(0);
     for (int y = 0; y < it->rows_h; ++y) {
         for (int x = 0; x < it->rows_w; ++x) {
@@ -2996,6 +3197,12 @@ int Processor::image(const uint8_t* bytes, size_t n, int32_t image_tokens,
         FrameRGBA fa;
         RAD_TRY(decode_image_rgba(bytes, n, cfg_.max_source_pixels, &fa, why));
         composite_checkerboard(fa, &f);
+    } else if (cfg_.family == Family::Pixtral && cfg_.pixtral_mistral_common) {
+        /* mistral_common's _convert_to_rgb: alpha pasted onto white (PIL's paste with the
+         * picture's own mask); an opaque picture is its RGB. */
+        FrameRGBA fa;
+        RAD_TRY(decode_image_rgba(bytes, n, cfg_.max_source_pixels, &fa, why));
+        composite_white(fa, &f);
     } else {
         RAD_TRY(decode_image(bytes, n, cfg_.max_source_pixels, &f, why));
     }

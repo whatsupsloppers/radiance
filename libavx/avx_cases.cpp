@@ -200,7 +200,13 @@ std::vector<Case> build_cases() {
             add("mla_attn_sparse", { HI("M", 4), HI("heads", 4), HI("latent_dim", 32),
                                      HI("rope_dim", 16), HI("block_size", 4), HF("scale", 0.125),
                                      HS("dtype", "bf16") });
+            /* NemoChonk's sparse attention: the indexer's plain FP8 rows, the FP8 K|V row. */
+            add("dsa_quant", { HI("M", 7), HI("n", 128), HS("dtype", "bf16") });
+            add("kv_store_fp8ds", { HI("M", 5), HI("head_dim", 256), HI("block_size", 4) });
         }
+        /* Its sparse MQA in both dtypes, a head width with a vector tail (259 % 16 == 3). */
+        add("mqa_attn_sparse", { HI("M", 4), HI("heads", 3), HI("head_dim", 259),
+                                 HI("block_size", 4), HF("scale", 0.0625), HS("dtype", dt) });
         for (int norm : { 0, 1 })
             add("router_sigmoid_group_topk",
                 { HI("M", 5), HI("n_expert", 512), HI("top_k", 8), HI("n_group", 8),

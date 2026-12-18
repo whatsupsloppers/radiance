@@ -74,6 +74,9 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `pool_cols` | `M`(range) `n` `k` `mult`:f64/opt `dtype` | `x` → `y` (one mean column a window of k columns) |
 | `relu` | `M`(range) `n` `dtype` | `x` → `y` |
 | `clamp` | `M`(range) `n` `dtype` | `x`, `lo`w, `hi`w → `y` |
+| `clamped_relu2` | `M`(range) `n` `scale`:f64 `dtype` | `x` → `y` |
+| `wide_read` | `M`(range) `n` `hc` `dtype` | `h`, `logit`w → `x` |
+| `wide_write` | `M`(range) `n` `hc` `max_forget`:f64 `dtype` | `h`:inout, `update`, `write_logit`w, `retention_logit`w |
 | `conv2d` | `M`(range) `width` `cin` `cout` `kh` `kw` `stride` `pad` `cu_div`/opt `valid_stride`/opt `dtype` `t_last`/opt `act`/opt `stride_w`/opt | `x`, `w`w, `cu_seqlens`, `valid`? → `y`; `b`w? |
 | `conv2d_unfold` | `M`(range) `width` `cin` `kh` `kw` `stride` `pad` `cu_div`/opt `valid_stride`/opt `t_last`/opt `dtype` | `x`, `cu_seqlens`, `valid`? → `y` |
 | `pixtral_merge` | `M`(range) `n` `merge` `dtype` | `x`, `coord` → `y` |
@@ -172,6 +175,7 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `attn_local_rel` | `M`(range) `head_dim` `n_head` `left` `right` `softcap`:f64 `cu_div`/opt `dtype` | `q`, `k`, `v`, `relk`, `pds`w, `cu_seqlens` → `out` |
 | `sam_attn` | `M`(range) `head_dim` `n_head` `grid_h` `grid_w` `window` `scale`:f64 `dtype` | `q`, `k`, `v`, `cu_seqlens`, `out`, `rel_pos_h`w, `rel_pos_w`w |
 | `kv_store` | `M`(range) `head_dim` `n_head_kv` `block_size` `kv_dtype` `k_scale`:f64/opt `v_scale`:f64/opt `rope_dim`/opt | `k`, `v`, `slot_mapping`, `kv_cache`:inout |
+| `kv_store_fp8ds` | `M`(range) `head_dim` `block_size` | `k`, `v`, `slot_mapping`, `kv_cache`:inout (one K/V head as K e4m3, V e4m3, then an f32 scale per 128 values: 528 bytes at head_dim 256) |
 | `rmsnorm_kv_store` | `M`(range) `n` `head_dim` `n_head_kv` `block_size` `kv_dtype` `eps`:f64 `wadd`:f64/opt `dtype` `k_scale`:f64/opt `v_scale`:f64/opt | `x`, `w`w, `y`, `slot_mapping`, `kv_cache`:inout |
 | `kv_store_streamed` | `M`(range) `head_dim` `n_head_kv` `block_size` `kv_dtype` `k_scale`:f64/opt `v_scale`:f64/opt `rope_dim`/opt | `k`, `v`, `slot_mapping`, `kv_cache`:inout, `res`:inout, `host`:inout, `slot_block`?:inout |
 | `rope` | `M`(range) `head_dim` `n_head` `n_head_kv` `theta`:f64 `scale`:f64 `mode` `rotary_dim`/opt `sections`/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt `ladder`/opt `llama3_factor`:f64/opt `llama3_low`:f64/opt `llama3_high`:f64/opt `llama3_orig`:f64/opt `rotary_offset`/opt `inverse`/opt | `qkv`:inout, `positions` |
@@ -388,6 +392,10 @@ Short causal convolution, recurrent/chunked delta-net state update and checkpoin
 | `gdn_recurrent_update_tree` | as `gdn_recurrent_update` | as `gdn_recurrent_update`; `spec_parent` |
 | `gdn_conv_recurrent_update_tree` | as `gdn_conv_recurrent_update` | as `gdn_conv_recurrent_update`; `spec_parent` |
 | `gdn_gated_rmsnorm` | `M`(range) `channels` `eps`:f64 `act`:str | `x`, `z`, `w`w → `o` |
+| `cu_mul` | `M`(range) `mult` | `len` → `out` |
+| `gdp_prep` | `M`(range) `head_k` `head_v` `num_householder` `chunk` `l2_eps`:f64/opt `softplus_thr`:f64/opt `lower_bound`:f64/opt | `x`, `a`, `b`, `A_log`w, `dt_bias`w, `cu` → `q`, `k`, `v`, `g`, `beta` |
+| `gdp_recurrent_update` | `M`(range) `head_k` `head_v` `num_householder` `scale`:f64 `l2_eps`:f64/opt `softplus_thr`:f64/opt `lower_bound`:f64/opt `state_form`:str/opt | `x`, `a`, `b`, `A_log`w, `dt_bias`w, `state`:inout, `state_idx`, `num_accepted`, `cu` → `o` |
+| `gdp_gated_norm` | `M`(range) `heads` `head_v` `num_householder` `eps`:f64 | `x`, `z`, `w`w → `o` |
 
 ## Collectives
 
@@ -479,6 +487,8 @@ Block-key indexing, top-k block selection and sparse attention passes (see `docs
 | `dsa_token_score` | `M`(range) `n` `heads` `window` `block_size` `seqs` `dtype` `row_part`/opt | `q`, `q_scale`, `gate`, `cache`, `bt`, `positions`, `cu` → `score`, `cu_part`? |
 | `dsa_token_select` | `M`(range) `topk` `window` `block_size` `seqs` | `scores`?, `kv_bt`, `positions`, `cu_seqlens` → `slots`, `length` |
 | `mla_attn_sparse` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `scale`:f64 `dtype` `kv_dtype`/opt | `q`, `q_rope`?, `kv`, `slots`, `length`, `sinks`w? → `out` |
+| `dsa_quant` | `M`(range) `n` `dtype` `floor`:f64/opt | `x` → `q`, `scale` (dsa_query without the Hadamard: one power-of-two E4M3 scale a row, ceil_pow2(max(amax, floor) / 448) from the f32 bits, a zero row a zero scale) |
+| `mqa_attn_sparse` | `M`(range) `heads` `head_dim` `block_size` `scale`:f64 `dtype` `kv_dtype`/opt | `q`, `kv`, `slots`, `length` → `out` (one K/V head, K then V in a row as kv_store writes it at n_head_kv 1, or kv_store_fp8ds's row at kv_dtype fp8_ds; no positions; p rounded to dtype before PV) |
 | `mla_project` | `M`(range) `heads` `head_dim` `latent_dim` `mode` `dtype` `w_stride`/opt `w_offset`/opt | `a`, `b`w → `y` |
 | `mla_expand_paged` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `n_seq` `slots` `offset`/opt `dtype` | `kv`, `block_table`, `seqused`, `kv_b`w, `out`, `offset`, `extent` |
 | `mla_gate_slice` | `M`(range) `heads` `in_dim` `dtype` | `x`, `gate`? → `out` |
