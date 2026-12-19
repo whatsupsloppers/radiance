@@ -15,6 +15,7 @@
 #define R4D_ATTN_GQA  16
 #define G8_MAX_DECODE_ROWS 128
 #define R4D_ATTN_H128 1
+#define R4D_ATTN_H128_SPLIT 1
 #define R4D_ATTN_H256 0
 
 #include "r4d_attn_paged_gqa8.hip"

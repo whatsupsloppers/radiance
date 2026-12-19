@@ -57,6 +57,12 @@ using std::max;
 #ifndef R4D_ATTN_H256
 #define R4D_ATTN_H256 1
 #endif
+/* Prefill KV split on head_dim 128 (r4d_attn_prefill_split.h), off unless the including unit
+ * enables it (gqa 16 at 1 KV head/rank, where a 16-row DFlash2 verify or short prefill chunk
+ * is a single query tile). */
+#ifndef R4D_ATTN_H128_SPLIT
+#define R4D_ATTN_H128_SPLIT 0
+#endif
 /* A unit that instantiates a ratio a second time at another page size tags its entry points
  * (`_bs4`: r4d_rad_attn_decode_h256_gqa4_bs4_bf16), so the two units link side by side. Empty by
  * default: every other unit's names are unchanged. */
@@ -113,14 +119,14 @@ using std::max;
 #define G8_P_BQ ((G8_P_NWARPS * 16) / G8_GQA)
 
 // a->splits > 1 with a->scratch set is the KV split (r4d_attn_prefill_split.h): segments in the
-// scratch, then the merge. Only the head_dim 256 entries set it (their rows declare the scratch);
-// the 128 and 64 legs have no split instance and always run the plain form, unchanged.
+// scratch, then the merge. Enabled for head_dim 256 and any head_dim 128 unit that defines
+// R4D_ATTN_H128_SPLIT 1 (their rows declare the scratch); other 128 and 64 legs run the plain form.
 template <int HEAD_DIM, int OPT, int KVP>
 static int g8_prefill_launch(const R4DArgs* a, hipStream_t s) {
     if (a->head_dim != HEAD_DIM || a->block_size != G8_BLOCK_SIZE) return -1;
     if (a->q_heads / a->kv_heads != G8_GQA) return -2;
     constexpr int BQ = G8_P_BQ;
-    constexpr bool CAN_SPLIT = HEAD_DIM == 256;
+    constexpr bool CAN_SPLIT = HEAD_DIM == 256 || (HEAD_DIM == 128 && R4D_ATTN_H128_SPLIT);
     /* The rotated int4 cache takes the split form even at one segment, so its merge un-rotates the
      * rows: the plain form's un-rotation at the store spills ~300 bytes a lane at 240 VGPRs. The
      * entry passes splits 1 only when the scratch holds a segment of every row (0 otherwise, the
@@ -460,10 +466,33 @@ extern "C" int GQ_SYM(r4d_rad_attn_prefill_h256_gqa, _bf16)(const RadArgs* a, Ra
 }
 #endif
 #if R4D_ATTN_H128
+#if R4D_ATTN_H128_SPLIT
+#define G8_H128_HOOK_(g, b, suf) r4d_attn_prefill_h128_gqa##g##_bs##b##suf
+#define G8_H128_HOOK(g, b, suf)  G8_H128_HOOK_(g, b, suf)
+extern "C" int G8_H128_HOOK(R4D_ATTN_GQA, G8_BLOCK_SIZE, _splits)(int q_len, int total_q, int num_seqs,
+                                                                  int kv_heads, int max_ctx) {
+    return r4d_prefill_splits_law(G8_P_BQ, G8_P_TILE, q_len, total_q, num_seqs, kv_heads, max_ctx,
+                                  r4d_prefill_wgps());
+}
+extern "C" int G8_H128_HOOK(R4D_ATTN_GQA, G8_BLOCK_SIZE, _last_splits)(void) {
+    return g_prefill_last_splits;
+}
+#undef G8_H128_HOOK
+#undef G8_H128_HOOK_
+extern "C" int64_t GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _scratch)(const RadArgs* a) {
+    return r4d_prefill_scratch(a, 128, 256, G8_P_BQ, G8_P_TILE);
+}
+extern "C" int64_t GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _i8_scratch)(const RadArgs* a) {
+    return r4d_prefill_scratch(a, 128, 2 * 128 + 4, G8_P_BQ, G8_P_TILE);
+}
+#endif
 extern "C" int GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _bf16)(const RadArgs* a, RadStream s) {
     R4DArgs r;
     const int rc = fill_paged(a, &r, 128);
     if (rc != RAD_OK) return rc;
+#if R4D_ATTN_H128_SPLIT
+    r.splits = r4d_prefill_splits(a, &r, G8_P_BQ, G8_P_TILE);
+#endif
     return g8_prefill_launch<128, G8_P_OPT_128, 1>(&r, (hipStream_t)s);
 }
 #endif
@@ -667,6 +696,9 @@ extern "C" int GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _i8)(const RadArgs* a, RadS
     R4DArgs r;
     const int rc = fill_paged_row(a, &r, 128, 2 * 128 + 4);
     if (rc != RAD_OK) return rc;
+#if R4D_ATTN_H128_SPLIT
+    r.splits = r4d_prefill_splits(a, &r, G8_P_BQ, G8_P_TILE);
+#endif
     return g8_prefill_launch<128, G8_P_OPT_128 | O_KVI8, 0>(&r, (hipStream_t)s);
 }
 extern "C" int64_t GQ_SYM(r4d_rad_attn_decode_h128_gqa, _i8_scratch)(const RadArgs* a) {

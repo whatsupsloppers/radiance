@@ -1833,7 +1833,7 @@ static void attn_verify_sweep(const Plugin& pl, const char* name, int64_t gqa, c
 /* A head-256 prefill geometry the KV split serves: queries per KV head, KV heads (a rank's), page
  * size, and the unit's test hooks' prefix (`<hook>_splits`, the law; `<hook>_last_splits`, the
  * count the unit's last launch used). The workgroup holds 384 / gqa query positions. */
-struct SplitGeo { int64_t gqa, kv_heads, bs; const char* hook; };
+struct SplitGeo { int64_t gqa, kv_heads, bs; const char* hook; int64_t head_dim = 256; };
 static const SplitGeo kSplitG6 = { 6, 2, 16, "r4d_attn_prefill_h256_gqa6" };
 
 /* The prefill kernel's KV split (r4d_attn_prefill_split.h): a launch with too few query tiles to
@@ -1868,7 +1868,7 @@ static void attn_split_case(const Plugin& pl, const SplitGeo& g, const char* nam
     const LastFn last = (LastFn)dlsym_plugin(pl.h, (std::string(g.hook) + "_last_splits").c_str());
     if (!law || !last) { ok(tag.c_str(), false, "libr4d lacks the split's test hooks"); return; }
 
-    const int64_t head_dim = 256, gqa = g.gqa, kv_heads = g.kv_heads, bs = g.bs;
+    const int64_t head_dim = g.head_dim, gqa = g.gqa, kv_heads = g.kv_heads, bs = g.bs;
     const int64_t q_heads = kv_heads * gqa, bq = 384 / gqa;
     const int64_t ns = (int64_t)seqs.size();
     const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
@@ -2065,7 +2065,7 @@ static void attn_prefill_rows_case(const Plugin& pl, const SplitGeo& g, const ch
      * from the bottom (a wave of two, at gqa 8), 58 two (a wave of four, at gqa 4), 105 one from
      * the bottom of the second workgroup's first wave (a wave of eight, at gqa 2). */
     static const int64_t kPairs[][2] = { { 58, 128 }, { 57, 96 }, { 105, 176 } };
-    const int64_t head_dim = 256, gqa = g.gqa, kv_heads = g.kv_heads, bs = g.bs;
+    const int64_t head_dim = g.head_dim, gqa = g.gqa, kv_heads = g.kv_heads, bs = g.bs;
     const int64_t q_heads = kv_heads * gqa, rowe = 2 * head_dim, q_max = 192;
     const int64_t mb = (q_max + bs - 1) / bs;
     /* One query for every row, so an ordinary key's score is its own magnitude; that magnitude
@@ -2167,7 +2167,7 @@ static void attn_mixed_step_case(const Plugin& pl, const SplitGeo& g, const char
     if (!sel(pre_name) && !sel("attn_mixed_step")) return;
     const RadKernelInfo* rd = find(pl, dec_name);
     const RadKernelInfo* rp = find(pl, pre_name);
-    const int64_t head_dim = 256, gqa = g.gqa, kv_heads = g.kv_heads, bs = g.bs;
+    const int64_t head_dim = g.head_dim, gqa = g.gqa, kv_heads = g.kv_heads, bs = g.bs;
     const int64_t q_heads = kv_heads * gqa;
     const int64_t dband = 64 / gqa, max_seqs = 16, max_ctx = 200000, top = 2048;
     const std::string tag = fmt("%s kv%lld mixed step: %d decode rows of %lld-%lld + a %lld-row "
@@ -2299,7 +2299,7 @@ static void attn_split_scratch_case(const Plugin& pl, const SplitGeo& g, const c
     }
     const int band = 2048, kv = (int)g.kv_heads, n_head = (int)(g.kv_heads * g.gqa), mctx = 262144;
     for (const int ms : { 1, 16, 64 }) {
-        std::vector<RadParam> ps = { PI("q_len", band), PI("head_dim", 256), PI("gqa", g.gqa),
+        std::vector<RadParam> ps = { PI("q_len", band), PI("head_dim", g.head_dim), PI("gqa", g.gqa),
             PI("n_head", n_head), PI("max_seqs", ms), PI("max_ctx", mctx), PI("block_size", g.bs),
             PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"), PS("kv_dtype", kv_dtype) };
         RadArgs a;
@@ -2312,7 +2312,7 @@ static void attn_split_scratch_case(const Plugin& pl, const SplitGeo& g, const c
             for (int t = n; t <= band; ++t) {
                 int sp = law(std::min(band, t), t, n, kv, mctx);
                 if (t % n == 0) sp = std::max(sp, law(t / n, t, n, kv, mctx));
-                if (sp > 1) worst = std::max(worst, (int64_t)t * sp * n_head * (256 + 2) * 4);
+                if (sp > 1) worst = std::max(worst, (int64_t)t * sp * n_head * (g.head_dim + 2) * 4);
             }
         ok(fmt("%s kv%d: split scratch at declare, %d sequences: %.2f MB (the law's worst %.2f MB)",
                name, kv, ms, need / 1e6, worst / 1e6).c_str(),
@@ -37873,6 +37873,7 @@ static void device_phase(const Plugin& pl) {
         static const SplitGeo kSplitG4 = { 4, 2, 16, "r4d_attn_prefill_h256_gqa4_bs16" };
         static const SplitGeo kSplitG2 = { 2, 4, 16, "r4d_attn_prefill_h256_gqa2" };
         static const SplitGeo kSplitG2Kv2 = { 2, 2, 16, "r4d_attn_prefill_h256_gqa2" };
+        static const SplitGeo kSplitH128G16 = { 16, 1, 16, "r4d_attn_prefill_h128_gqa16_bs16", 128 };
         static const struct { const SplitGeo* g; const char* row; const char* kv; } split_rows[] = {
             { &kSplitG6, "attn_prefill_h256_gqa6_i8", "i8" },
             { &kSplitG6, "attn_prefill_h256_gqa6_bf16kv", "bf16" },
@@ -37886,6 +37887,8 @@ static void device_phase(const Plugin& pl) {
             { &kSplitG4, "attn_prefill_h256_gqa4_bf16kv", "bf16" },
             { &kSplitG2, "attn_prefill_h256_gqa2_i8", "i8" },
             { &kSplitG2, "attn_prefill_h256_gqa2_bf16kv", "bf16" },
+            { &kSplitH128G16, "attn_prefill_h128_gqa16_i8", "i8" },
+            { &kSplitH128G16, "attn_prefill_h128_gqa16_bf16kv", "bf16" },
         };
         struct SplitSpec { std::vector<SplitSeq> seqs; int force; bool law; int64_t lead = 0, tail = 0, dmax = 0; };
         const SplitSpec split_specs[] = {
@@ -37901,8 +37904,14 @@ static void device_phase(const Plugin& pl) {
             { { { 53, 12000 } }, 16, true, 8, 0 }, { { { 64, 9000 }, { 11, 8192 } }, 6, true, 3, 0 },
         };
         for (const auto& sr : split_rows) {
-            for (const auto& sp : split_specs)
-                attn_split_case(pl, *sr.g, sr.row, sr.kv, sp.seqs, sp.force, sp.law, sp.lead, sp.tail, sp.dmax);
+            for (const auto& sp : split_specs) {
+                /* At gqa 16 (BQ = 24), 640 rows is 27 query tiles on 32 WGPs: S = 2 does not beat
+                 * S = 1, so the law rightly leaves it unsplit. */
+                const bool expect_split =
+                    sp.law && !(sr.g->gqa == 16 && sp.seqs.size() == 1 && sp.seqs[0].q == 640);
+                attn_split_case(pl, *sr.g, sr.row, sr.kv, sp.seqs, sp.force, expect_split, sp.lead,
+                                sp.tail, sp.dmax);
+            }
             attn_split_scratch_case(pl, *sr.g, sr.row, sr.kv);
             if (!std::strcmp(sr.kv, "bf16")) attn_prefill_rows_case(pl, *sr.g, sr.row);
         }
@@ -37916,6 +37925,7 @@ static void device_phase(const Plugin& pl) {
             { &kSplitG8, "attn_prefill_h256_gqa8_i8", "attn_decode_h256_gqa8_i8", "i8" },
             { &kSplitG4, "attn_prefill_h256_gqa4_i8", "attn_decode_h256_gqa4_i8", "i8" },
             { &kSplitG2Kv2, "attn_prefill_h256_gqa2_i8", "attn_decode_h256_gqa2_i8", "i8" },
+            { &kSplitH128G16, "attn_prefill_h128_gqa16_i8", "attn_decode_h128_gqa16_i8", "i8" },
         };
         for (const auto& mr : mixed_rows)
             for (const auto& c : { std::make_pair(15, 5), std::make_pair(15, 10), std::make_pair(3, 1),

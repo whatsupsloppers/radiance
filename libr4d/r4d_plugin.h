@@ -382,7 +382,9 @@ int64_t r4d_rad_attn_decode_h128_gqa2_scratch(const RadArgs*);
 /* Sixteen queries per KV head at head_dim 128 (Nemotron-H): the gqa8 body at gqa 16
  * (r4d_attn_paged_h128_gqa16.hip). */
 int     r4d_rad_attn_prefill_h128_gqa16_i8 (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa16_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_prefill_h128_gqa16_bf16(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa16_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa16_i8 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa16_bf16 (const RadArgs*, RadStream);
