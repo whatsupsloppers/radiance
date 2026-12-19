@@ -137,6 +137,20 @@ int halo_rad_attn_dense_h128(const RadArgs* a, RadStream s);
 int halo_rad_attn_cross(const RadArgs* a, RadStream s);
 int halo_rad_attn_dense(const RadArgs* a, RadStream s);
 int halo_rad_attn_dense_wide(const RadArgs* a, RadStream s);
+/* halo_attn_gen.hip's dense kernel at the cross and prefix-self forms (wave 2's attn rows). */
+int halo_rad_attn_cross(const RadArgs* a, RadStream s);
+int halo_rad_attn_prefix_self(const RadArgs* a, RadStream s);
+/* --- r3dh_vsa.hip (libhalo's halo_vsa.hip) --- */
+int64_t r3dh_rad_vsa_select_scratch(const RadArgs* a);
+int r3dh_rad_vsa_select(const RadArgs* a, RadStream s);
+int r3dh_rad_attn_vsa(const RadArgs* a, RadStream s);
+/* --- r3dh_hca.hip (libr4d's r4d_hca.hip, scalar kernels only) --- */
+int r3dh_rad_vha_postmix(const RadArgs* a, RadStream s);
+int r3dh_rad_vha_postmix_partial(const RadArgs* a, RadStream s);
+int r3dh_rad_vha_postmix_finish(const RadArgs* a, RadStream s);
+int r3dh_rad_hca_compress(const RadArgs* a, RadStream s);
+int64_t r3dh_rad_hca_attn_scratch(const RadArgs* a);
+int r3dh_rad_hca_attn(const RadArgs* a, RadStream s);
 int halo_rad_conv2d_nhwc(const RadArgs* a, RadStream s);
 int halo_rad_lora_shrink(const RadArgs* a, RadStream s);
 int halo_rad_lora_expand(const RadArgs* a, RadStream s);
@@ -370,6 +384,16 @@ int r3d_shape_rope            (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_rope_axial      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rope_table      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_attn_vit        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+/* Wave 2 (worker F): the Inkling 2 residuals and the ERNIE-5.5 HCA/VHA rows' hooks, ported from
+ * kernelcommon/rad_gpu_shapes.h's r4d instantiations (the r3d copies read through this file's
+ * gi/act_dt helpers). */
+int r3d_shape_attn_res_mix3   (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_attn_res_mix4   (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_vha_postmix     (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_vha_postmix_partial(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_vha_postmix_finish   (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_hca_compress    (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_hca_attn        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_kv_store        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_embed_lookup    (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gemm_nt_f32     (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -671,6 +695,59 @@ int r3d_shape_dsa_token_select   (const RadParam*, int, int, RadOpdDesc*);
 int r3d_shape_mla_attn_sparse    (const RadParam*, int, int, RadOpdDesc*);
 int r3d_rad_dspark_walk_step     (const RadArgs* a, RadStream s);
 int r3d_shape_dspark_walk_step   (const RadParam*, int, int, RadOpdDesc*);
+
+/* DeepSeek-V4.1's elem ops (libr4d/r4d_ds41_elem.hip, worker H's ledger). */
+int r3d_rad_token_map            (const RadArgs* a, RadStream s);
+int r3d_shape_token_map          (const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_ds41_rope_rows       (const RadArgs* a, RadStream s);
+int r3d_shape_rope_rows          (const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_softmax_pool         (const RadArgs* a, RadStream s);
+int r3d_shape_softmax_pool       (const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_entry_store          (const RadArgs* a, RadStream s);
+int r3d_shape_entry_store        (const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_embed_lookup_planes  (const RadArgs* a, RadStream s);
+int r3d_shape_embed_lookup_planes(const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_ds41_vit_rope2d      (const RadArgs* a, RadStream s);
+int r3d_shape_ds41_vit_rope2d    (const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_ds41_pack3x3         (const RadArgs* a, RadStream s);
+int r3d_shape_ds41_pack3x3       (const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_ds41_span_rows       (const RadArgs* a, RadStream s);
+int r3d_shape_ds41_span_rows     (const RadParam*, int, int, RadOpdDesc*);
+
+/* The mHC family (libr4d/r4d_ds41_elem.hip, worker H's ledger). */
+int r3d_rad_mhc_mix              (const RadArgs* a, RadStream s);
+int64_t r3d_rad_mhc_mix_scratch  (const RadArgs* a);
+int r3d_shape_mhc_mix            (const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_mhc_collapse         (const RadArgs* a, RadStream s);
+int r3d_shape_mhc_collapse       (const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_mhc_collapse_rmsnorm (const RadArgs* a, RadStream s);
+int r3d_shape_mhc_collapse_rmsnorm(const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream s);
+int r3d_shape_mhc_post_collapse_rmsnorm(const RadParam*, int, int, RadOpdDesc*);
+
+/* DeepSeek-V4.1's sparse indexer (libr4d/r4d_ds41_sparse.hip, worker H's ledger). */
+int r3d_rad_ds41_index_score   (const RadArgs* a, RadStream s);
+int r3d_rad_ds41_index_candidates(const RadArgs* a, RadStream s);
+int r3d_rad_ds41_index_topk    (const RadArgs* a, RadStream s);
+int64_t r3d_rad_ds41_index_topk_scratch(const RadArgs* a);
+int r3d_shape_index_score      (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_index_candidates (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_index_topk       (const RadParam*, int, int, RadOpdDesc*);
+/* --- r3d_ds41_elem_g.hip: DeepSeek-V4.1's elem ops, worker G-tail's ledger (libr4d's
+ * r4d_ds41_elem.hip). A distinct file from port2/h-mla-ds41's r3d_ds41_elem.hip (worker H's eight
+ * other bodies) so the two branches merge additively; the naming decision is in the unit's header.
+ * Batch D1: stream_gate_add. D2/D3 add the roundtrip + router bodies to the same file. --- */
+int r3d_rad_stream_gate_add      (const RadArgs* a, RadStream s);
+int r3d_shape_stream_gate_add    (const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_quant_roundtrip      (const RadArgs* a, RadStream s);
+int r3d_shape_quant_roundtrip    (const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_rope_rows_roundtrip  (const RadArgs* a, RadStream s);
+int r3d_shape_rope_rows_roundtrip(const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_router_scored_topk     (const RadArgs* a, RadStream s);
+int r3d_shape_router_scored_topk   (const RadParam*, int, int, RadOpdDesc*);
+int r3d_rad_router_scored_topk_vl  (const RadArgs* a, RadStream s);
+int r3d_shape_router_scored_topk_vl(const RadParam*, int, int, RadOpdDesc*);
+
 }  /* extern "C" */
 
 #endif  /* RAD_R3D_PLUGIN_H */

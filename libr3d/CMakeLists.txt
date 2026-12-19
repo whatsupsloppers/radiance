@@ -93,6 +93,13 @@ set(R3D_UNITS
   # libhalo's windowed paged attention (scalar split-KV and wave-matrix), head_dim 256 / gqa 2 and
   # 512 / gqa 8, bf16 and int8 caches.
   "r3dh_attn_window|"
+  # libhalo's video sparse attention (halo_vsa.hip): vsa_select's tile selection and attn_vsa's
+  # block-sparse attention, head_dim 128 at 4x4x4 tiles, bf16 with the int8 Q.K and fp8 P.V forms.
+  "r3dh_vsa|"
+  # libr4d's ERNIE-5.5 HCA & VHA (r4d_hca.hip): the scalar kernels of the value-head postmix
+  # (flat and split forms) and the HCA compressor and latent MQA; the gfx12 WMMA fast paths are
+  # not portable to the RDNA3 wave-matrix layout and are left to libr4d (see the unit's header).
+  "r3dh_hca|"
   # Absorbed MLA: the per-head projections (absorb/expand through the shared latent weight).
   "r3d_mla_project|"
   # Dense causal latent attention over a paged [latent | rope] cache: a wave a (row, head), the
@@ -101,6 +108,24 @@ set(R3D_UNITS
   # Absorbed MLA over the shared latent cache (libr4d's vectorised wave kernel): the wave, matrix
   # and rows forms over a bf16 or an E4M3 cache.
   "r3d_mla|"
+  # The Lightning Indexer's block score (libr4d's r4d_dsa.hip): the FP8 dots vectorised f32,
+  # gfx11 having no fp8 matrix unit.
+  "r3d_dsa|"
+  # ERNIE-5.5 D-layer's token-level indexer and sparse absorbed MLA (libr4d's r4d_ernie_dsa.hip):
+  # index store, token score (vectorised), the radix token select, and the sparse wave kernels.
+  "r3d_ernie_dsa|"
+  # DeepSeek-V4.1's DSpark Markov walk (libr4d's r4d_ds41_walk.hip): one step on a rank's
+  # vocabulary shard, the fma chain and the u64 key libr4d's own.
+  "r3d_ds41_walk|"
+  # DeepSeek-V4.1's elem ops (libr4d's r4d_ds41_elem.hip): token_map, ds41_rope_rows, softmax_pool,
+  # entry_store, embed_lookup_planes, ds41_vit_rope2d, ds41_pack3x3 and ds41_span_rows.
+  "r3d_ds41_elem|"
+  # The mHC family (libr4d's r4d_ds41_elem.hip): the projection with its gates and Sinkhorn
+  # mixing, the collapse, and the two fused collapse+norm chains.
+  "r3d_mhc|"
+  # DeepSeek-V4.1's sparse indexer (libr4d's r4d_ds41_sparse.hip): index score, the two-level
+  # candidates pass and the exact radix top-k; the scalar kernel serves every height.
+  "r3d_ds41_sparse|"
   # The sampler's spine: the row's top-R in one scan, and the stages that turn the candidate plane
   # the top-R produces into one token -- argmax, temp, top-k, the draw, and the four narrowings.
   # Activation quantisation: per-(row, group) symmetric E4M3 and int8, the gated form that
@@ -158,6 +183,11 @@ set(R3D_UNITS
   # The same shape over a block-scaled fp8 weight, decoded to f16 exactly (E4M3's four exponent bits
   # and three mantissa bits are a subset of f16's), and over int8 codes.
   "r3d_gemm_fp8a16_nt_m1|"
+  # DeepSeek-V4.1's elem ops, worker G-tail's ledger (libr4d's r4d_ds41_elem.hip): Engram's
+  # normalised-dot gated write. A distinct file from port2/h-mla-ds41's r3d_ds41_elem.hip (worker
+  # H's eight other bodies) so the two branches merge additively -- the naming decision is in the
+  # unit's header. Batches D2/D3 add the six roundtrip bodies and the two router bodies here.
+  "r3d_ds41_elem_g|"
   # A row in r3d_rows.cpp must name an entry point defined by one of these units: an undefined
   # symbol makes the whole plugin fail to load.
 )

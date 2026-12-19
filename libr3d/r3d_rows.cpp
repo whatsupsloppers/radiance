@@ -788,6 +788,12 @@ static const RadConstraint cLogitsVocabIqr[] = { C_DIV("n_embd", 256), C_IN("dty
  * wave's four-elements-a-lane store is whole. */
 static const RadConstraint cQuantFp8[]   = { C_IN("dtype", "bf16"), C_EQ("group", R3D_FP8_BLOCK),
                                              C_DIV("n", 4) };
+/* quant_act_fp8 at group 32 (mxfp8): libr4d's g32 band over the same kernel entry — group is a
+ * parameter there (any power of two from 4 to 512), so the row is the band, not a kernel. The
+ * bands of the two rows are disjoint on `group`, and neither outranks the other. */
+static const RadConstraint cQuantActFp8G32[] = {
+    C_DIV("n", 32), C_EQ("group", 32), C_IN("dtype", "bf16"),
+};
 /* `quant_act_i8` is the per-row int8 whose codes are in the int8 WMMA's step order, so its width
  * is a whole 16-byte step. `quant_act_i8g` is per group with row-major codes, as a dot2 GEMM reads
  * them; it is the activation of this library's i8a8 row. */
@@ -940,6 +946,49 @@ static const RadConstraint cMoeGemmBf16[] = { C_IN("dtype", "bf16"), C_GE("n_exp
 static const RadConstraint cLogitsGemm[] = { C_GE("M", 1), C_GE("n_vocab", 1),
                                              C_DIV("n_embd", 32) };
 static const RadConstraint cLogitsGemmI8[] = { C_DIV("n_embd", 128), C_IN("dtype", "bf16") };
+/* DeepSeek-V4.1's elem ops (libr4d's r4d_ds41_elem.inc), worker G-tail's ledger: what each launch
+ * in r3d_ds41_elem_g.hip accepts; a condition between parameters is refused there and by libref
+ * alike. Batch D1 is stream_gate_add; the roundtrip and router rows land in batches D2/D3 with
+ * their own constraint sets. */
+static const RadConstraint cDs41StreamGate[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 16), C_IN("dtype", "bf16"),
+};
+/* One row a format, so each states the scales that format takes (r4d verbatim). The kernel also
+ * accepts f32 scale for fp8 and e4m3 scale for fp4, and refuses the cross combinations. */
+static const RadConstraint cDs41QuantFp8[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("block", 1), C_IN("format", "fp8_e4m3"),
+    C_IN("scale", "ue8m0 f32"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDs41QuantFp4[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("block", 1), C_IN("format", "fp4_e2m1"),
+    C_IN("scale", "ue8m0 e4m3"), C_IN("dtype", "bf16"),
+};
+/* The fused chains (r4d verbatim, incl. the shared rope constraint macro). One row a format, as
+ * for the quant pair. */
+#define C_DS41_ROPE                                                                                \
+    C_GE("M", 1), C_GE("n_head", 1), C_GE("head_dim", 2), C_GE("rot", 2), C_DIV("rot", 2),         \
+        C_GE("off", 0), C_GE("inverse", 0), C_LE("inverse", 1), C_IN("mode", "gptj neox"),          \
+        C_GE("block", 1), C_IN("dtype", "bf16")
+static const RadConstraint cDs41RopeRtFp8[] = {
+    C_DS41_ROPE, C_IN("format", "fp8_e4m3"), C_IN("scale", "ue8m0 f32"),
+};
+static const RadConstraint cDs41RopeRtFp4[] = {
+    C_DS41_ROPE, C_IN("format", "fp4_e2m1"), C_IN("scale", "ue8m0 e4m3"),
+};
+#undef C_DS41_ROPE
+/* top_k <= 32: round j parks its pick on lane j of the row's wave (r4d verbatim). */
+static const RadConstraint cDs41RouterScored[] = {
+    C_GE("M", 1),     C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32),   C_IN("score", "sigmoid sqrtsoftplus softmax"),
+    C_IN("dtype", "f32"),
+};
+/* router_scored_topk_vl: HF's gate swaps its correction bias for bias_vl on image-span rows (the
+ * `mask`). Same limits; selection moves, weights don't. */
+static const RadConstraint cDs41RouterScoredVL[] = {
+    C_GE("M", 1),     C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32),   C_IN("score", "sigmoid sqrtsoftplus softmax"),
+    C_IN("dtype", "f32"),
+};
 /* The quantised GEMM above decode heights. Here `dtype` is the operand scheme (gemm_q_shape
  * switches on it), so C_IN filters rows, unlike logits_gemm, where the band's dtype names the
  * activation. M >= 17 complements gemm_nt_q_fp8a8_m16's M <= 16; a higher floor would leave batched
@@ -1458,6 +1507,28 @@ static const RadConstraint cAttnDenseH768[] = {
 static const RadConstraint cAttnDenseH1152[] = {
     C_EQ("head_dim", 1152), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
+/* libhalo's video sparse attention (r3dh_vsa.hip): the tile geometry is fixed at 4 x 4 x 4. */
+static const RadConstraint cVsa[] = {
+    C_EQ("head_dim", 128), C_EQ("tile_t", 4), C_EQ("tile_h", 4), C_EQ("tile_w", 4),
+    C_GE("patch", 1),
+};
+/* libr4d's ERNIE-5.5 HCA & VHA rows (r3dh_hca.hip), constraints as libr4d's table has them. */
+static const RadConstraint cVhaPostmix[] = {
+    C_GE("M", 1),       C_LE("M", 65535),     C_GE("heads", 1),      C_LE("heads", 64),
+    C_GE("head_dim", 1), C_GE("rank", 1),     C_LE("rank", 64),      C_IN("dtype", "bf16")
+};
+static const RadConstraint cVhaPostmixSplit[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
+    C_GE("head_dim", 1), C_GE("rank", 1), C_LE("rank", 64), C_IN("dtype", "bf16") };
+static const RadConstraint cHcaCompress[] = {
+    C_GE("M", 1),       C_GE("n", 32),        C_LE("n", 1024),       C_GE("ratio", 1),
+    C_GE("rotary_dim", 0), C_IN("dtype", "bf16")
+};
+static const RadConstraint cHcaAttn[] = {
+    C_GE("M", 1),       C_LE("M", 65535),     C_EQ("latent_dim", 512), C_GE("heads", 1),
+    C_LE("heads", 64),  C_GE("ratio", 0),     C_GE("window", 1),     C_GE("block_size", 1),
+    C_LE("block_size", 256), C_IN("dtype", "bf16")
+};
 static const RadConstraint cConv2dBf16[] = { C_IN("dtype", "bf16") };
 
 static int r3d_conv_geom(const RadParam* p, int n_p, const RadTensor* pl, int n,
@@ -1844,6 +1915,140 @@ static const RadConstraint cMlaExpandRows[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
     C_EQ("latent_dim", 512), C_EQ("rope_dim", 64), C_IN("dtype", "bf16"),
 };
+/* The Lightning Indexer's rows and the sparse MLA rows, as libr4d states them. */
+static const RadConstraint cDsaIndexStore[] = { C_GE("M", 1), C_EQ("n", 128), C_GE("block_size", 1) };
+static const RadConstraint cDsaTokenScore[] = { C_GE("M", 1),
+                                                C_LE("M", 65535),
+                                                C_EQ("n", 128),
+                                                /* r4d spells this C_IN("heads", "16 32 48 64");
+                                                 * libr3d's row loop refuses a string list on a
+                                                 * non-string parameter, and the set is exactly
+                                                 * [16, 64]'s multiples of 16. The body refuses
+                                                 * any other heads at launch, as r4d's does. */
+                                                C_GE("heads", 16),
+                                                C_LE("heads", 64),
+                                                C_DIV("heads", 16),
+                                                C_GE("window", 0),
+                                                C_GE("block_size", 1),
+                                                C_GE("seqs", 1),
+                                                C_IN("dtype", "fp8_e4m3") };
+static const RadConstraint cDsaTokenSelect[] = { C_GE("M", 1),
+                                                 C_LE("M", 65535),
+                                                 C_GE("topk", 1),
+                                                 C_GE("window", 0),
+                                                 C_GE("block_size", 1),
+                                                 C_GE("seqs", 1) };
+static const RadConstraint cMlaAttnSparseI8[] = { C_GE("M", 1),
+                                                  C_LE("M", 65535),
+                                                  C_EQ("latent_dim", 512),
+                                                  C_GE("heads", 1),
+                                                  C_LE("heads", 64),
+                                                  /* r4d spells this C_IN("rope_dim", "0 64"); libr3d's row loop refuses a string
+                                                 * list on a non-string parameter. The band
+                                                 * widens to [0, 64]; the sparse body
+                                                 * refuses any other rope_dim at launch
+                                                 * (R != 0 && R != kMlaRD), as r4d's
+                                                 * constraint did. */
+                                                  C_GE("rope_dim", 0),
+                                                  C_LE("rope_dim", 64),
+                                                  C_GE("block_size", 1),
+                                                  C_LE("block_size", 256),
+                                                  C_IN("dtype", "bf16"),
+                                                  C_IN("kv_dtype", "i8") };
+static const RadConstraint cMlaAttnSparse[] = { C_GE("M", 1),
+                                                C_LE("M", 65535),
+                                                C_EQ("latent_dim", 512),
+                                                C_GE("heads", 1),
+                                                C_LE("heads", 64),
+                                                /* r4d spells this C_IN("rope_dim", "0 64"); libr3d's row loop refuses a string
+                                                 * list on a non-string parameter. The band
+                                                 * widens to [0, 64]; the sparse body
+                                                 * refuses any other rope_dim at launch
+                                                 * (R != 0 && R != kMlaRD), as r4d's
+                                                 * constraint did. */
+                                                  C_GE("rope_dim", 0),
+                                                  C_LE("rope_dim", 64),
+                                                C_GE("block_size", 1),
+                                                C_LE("block_size", 256),
+                                                C_IN("dtype", "bf16") };
+static const RadConstraint cDsaScore[] = {
+    C_GE("M", 1),      C_LE("M", 65535), C_EQ("n", 128),           C_EQ("heads", 32),
+    C_GE("blocks", 1), C_GE("seqs", 1),  C_IN("dtype", "fp8_e4m3")
+};
+/* The DSpark walk (libr4d's r4d_ds41_walk.inc): one step of the full-vocabulary Markov walk on a
+ * rank's vocabulary shard. */
+static const RadConstraint cDs41Walk[] = {
+    C_GE("M", 1), C_GE("steps", 1), C_GE("step", 0), C_GE("rank", 32), C_LE("rank", 512), C_DIV("rank", 32),
+    C_GE("n_vocab", 1), C_GE("N", 0), C_GE("vocab_off", 0), C_GE("world", 1), C_LE("world", 64),
+    C_IN("dtype", "f32"),
+};
+
+/* DeepSeek-V4.1's elem ops (libr4d's r4d_ds41_elem.inc): what each launch in r3d_ds41_elem.hip
+ * accepts; a condition between parameters (n % block, off + rot <= head_dim) is refused there and
+ * by libref alike. */
+static const RadConstraint cDs41TokenMap[] = { C_GE("M", 1), C_GE("n_vocab", 1) };
+static const RadConstraint cDs41RopeRows[] = {
+    C_GE("M", 1),       C_GE("n_head", 1),   C_GE("head_dim", 2), C_GE("rot", 2),
+    C_DIV("rot", 2),    C_GE("off", 0),      C_GE("inverse", 0),  C_LE("inverse", 1),
+    C_IN("mode", "gptj neox"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDs41SoftmaxPool[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("ratio", 1), C_LE("ratio", 64), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDs41EntryStore[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("block_size", 1), C_IN("dtype", "bf16"),
+};
+/* ds41_vit_rope2d / ds41_pack3x3: DeepSeek-V4.1's tower geometry -- both rotary axes on one ladder,
+ * and the aligner's 3x3 zero-padded pack. */
+static const RadConstraint cDs41VitRope[] = {
+    C_GE("M", 1), C_GE("head_dim", 4), C_GE("n_head", 1), C_IN("dtype", "bf16 f32"),
+};
+static const RadConstraint cDs41Pack[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("merge", 2), C_IN("dtype", "bf16 f32"),
+};
+/* ds41_span_rows: the learned rows a typed image span takes -- row 0 start, 2 newline, 3 end;
+ * row 1 is the encoder's own rows and is not written. A copy, no arithmetic. */
+static const RadConstraint cDs41SpanRows[] = {
+    C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDs41EmbedPlanes[] = {
+    C_GE("M", 1), C_GE("n_embd", 1), C_GE("n_vocab", 1), C_GE("group", 1), C_IN("dtype", "bf16"),
+};
+
+/* The mHC family (libr4d's r4d_ds41_elem.inc): the projection with its gates and Sinkhorn mixing,
+ * the collapse, and the two fused collapse+norm chains. */
+static const RadConstraint cDs41MhcMix[] = {
+    C_GE("M", 1),          C_GE("n", 1),           C_GE("hc", 2), C_LE("hc", 8),
+    C_GE("iterations", 1), C_LE("iterations", 256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDs41MhcCollapse[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDs41CollapseNorm[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+};
+/* mhc_post_bf16's range (cMhcPlain). */
+static const RadConstraint cDs41PostCollapseNorm[] = {
+    C_GE("M", 1),  C_LE("M", 65535), C_GE("n", 1),          C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8),    C_IN("dtype", "bf16"),
+};
+
+/* DeepSeek-V4.1's sparse indexer (libr4d's r4d_ds41_sparse.inc): the launch checks of
+ * r3d_ds41_sparse.hip. */
+/* 128-wide index keys held in registers, a slot dim/ratio wide read 16 bytes at a time. */
+static const RadConstraint cDs41IndexScore[] = {
+    C_GE("M", 1),     C_GE("heads", 1), C_EQ("dim", 128),      C_GE("ratio", 1), C_LE("ratio", 16),
+    C_GE("width", 1), C_LE("width", 1073741823), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDs41IndexCand[] = {
+    C_GE("M", 1),          C_GE("width", 1), C_LE("width", 1073741823), C_GE("block", 1),
+    C_GE("topk_blocks", 1), C_GE("ratio", 1),
+};
+static const RadConstraint cDs41IndexTopk[] = {
+    C_GE("M", 1), C_GE("width", 1), C_LE("width", 1073741823), C_GE("topk", 1),
+    C_LE("topk", 1073741823), C_GE("ratio", 1),
+};
+
 extern "C" {
 int  halo_rad_ar_init(const RadParam*, int, int rank, int world, void** out);
 void halo_rad_ar_fini(void*);
@@ -2008,6 +2213,48 @@ ROW_DEV_NOTUNE("attn_dense_h1152_bf16", "attn_dense", "attn",
     "bf16 operands, f32 accumulation",
     R3D_PRIO_ONLY, cAttnDenseH1152, halo_rad_attn_dense_wide),
 
+
+/* ---- video sparse attention (r3dh_vsa.hip, libhalo's halo_vsa.hip) ---------------------------- */
+ROW_DEV_NOTUNE("vsa_select_h128_bf16", "vsa_select", "attn",
+    "video sparse attention's tile selection: f32 tile means of q, k (and v), f32 tile scores, the top k video tiles of each video query tile ascending, and the coarse softmax over the tiles times the v means",
+    "head_dim 128, 4 x 4 x 4 tiles, at most 3072 tiles; the k and v means of a group of heads in scratch, eight (four above 1536 tiles) query tiles a workgroup",
+    "bf16 q / k / v / coarse, i32 segs / geom / sel; f32 means, scores and softmax",
+    R3D_PRIO_ONLY, cVsa, r3dh_rad_vsa_select, r3dh_rad_vsa_select_scratch),
+
+ROW_DEV_NOTUNE("attn_vsa_h128_bf16", "attn_vsa", "attn",
+    "block-sparse attention over the selected 64-row tiles, with the gated coarse term",
+    "head_dim 128, 4 x 4 x 4 tiles, a workgroup two query tiles of one head walking the merge of their key tiles, each tile's rows computed from the geometry; the int8 Q.K form (k_i8 / k_scale)",
+    "bf16 q / k / v / coarse / gate / out, i32 segs / geom / sel; bf16 operands, fp32 accumulate; or i8 Q.K codes, i32 accumulate; or E4M3 V codes and P, fp32 accumulate",
+    R3D_PRIO_ONLY, cVsa, r3dh_rad_attn_vsa),
+
+/* ---- ERNIE-5.5's HCA & VHA (r3dh_hca.hip, from libr4d; the gfx12 WMMA fast paths are not
+ * ported -- the scalar kernels below cover every geometry the bands declare) -------------------- */
+ROW_DEV_NOTUNE("vha_postmix_bf16", "vha_postmix", "attn",
+    "low-rank value-head post-attention mix, mix matrix in LDS then head reduction per column tile",
+    "M<=65535, heads<=64, rank<=64, bf16",
+    "bf16 inputs/outputs, f32 mix build with bf16 round before f32 reduction",
+    R3D_PRIO_ONLY, cVhaPostmix, r3dh_rad_vha_postmix, nullptr, nullptr, nullptr, r3d_shape_vha_postmix),
+ROW_DEV_NOTUNE("vha_postmix_partial_bf16", "vha_postmix_partial", "attn",
+    "one attention rank's heads' part of the value-head mix, x staged in LDS a column tile a block",
+    "M<=65535, heads<=64, rank<=64, 16 columns of head_dim across 256 threads",
+    "bf16 x/u, f32 part: the rank's own share, the world sums these before any rounding",
+    R3D_PRIO_ONLY, cVhaPostmixSplit, r3dh_rad_vha_postmix_partial, nullptr, nullptr, nullptr, r3d_shape_vha_postmix_partial),
+ROW_DEV_NOTUNE("vha_postmix_finish_bf16", "vha_postmix_finish", "attn",
+    "folds the world's summed value-head mix part back into one rank's heads",
+    "M<=65535, heads<=64, rank<=64, part [M, rank, head_dim] f32",
+    "bf16 x/v/out, f32 part read as the world's sum; out may not alias x",
+    R3D_PRIO_ONLY, cVhaPostmixSplit, r3dh_rad_vha_postmix_finish, nullptr, nullptr, nullptr, r3d_shape_vha_postmix_finish),
+ROW_DEV_NOTUNE("hca_compress_bf16", "hca_compress", "attn",
+    "HCA KV block compressor: per-block channel softmax pooling, RMSNorm, and GPT-J YaRN RoPE",
+    "n in [32, 1024], rot<=n even, bf16 kg/out, f32 ape, f32 or bf16 gain",
+    "f32 softmax and variance, bf16 boundaries between pool, norm, and rotary",
+    R3D_PRIO_ONLY, cHcaCompress, r3dh_rad_hca_compress, nullptr, nullptr, nullptr, r3d_shape_hca_compress),
+ROW_DEV_NOTUNE("hca_attn_bf16", "hca_attn", "attn",
+    "HCA causal latent MQA over compressed block pages union raw window, wave a (row, head), split",
+    "latent_dim=512, heads<=64, block_size<=256, bf16; ratio 0 (window only) and the anchor block form",
+    "bf16 Q/cache/out, f32 or bf16 sinks, f32 online softmax and split merge",
+    R3D_PRIO_ONLY, cHcaAttn, r3dh_rad_hca_attn, r3dh_rad_hca_attn_scratch, nullptr, nullptr, r3d_shape_hca_attn),
+
 ROW_DEV_NOTUNE("conv2d_nhwc_bf16", "conv2d_nhwc", "conv",
     "2D convolution over NHWC activations (halo_conv2d_nhwc.hip): implicit GEMM over tap-major weights",
     "any NHWC shape, k=1/3, stride=1/2, same/valid pad, optional 2x nearest upsample",
@@ -2099,6 +2346,11 @@ ROW_DEV_NOTUNE("quant_act_fp8_bf16", "quant_act_fp8", "quant",
     "bf16 in, fp8_e4m3 codes, f32 scales",
     R3D_PRIO_ONLY, cQuantFp8, r3d_rad_quant_act_fp8, nullptr, nullptr, nullptr, r3d_shape_quant_act_fp8),
 
+ROW_DEV_NOTUNE("quant_act_fp8_g32", "quant_act_fp8", "quant",
+    "per-(row, 32-column) symmetric E4M3 quantisation (mxfp8) of a bf16 activation",
+    "n a multiple of 32, group 32; the same kernel as quant_act_fp8_bf16 at its group, ue8m0 0 only, as that row",
+    "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 32 columns)",
+    R3D_PRIO_ONLY, cQuantActFp8G32, r3d_rad_quant_act_fp8, nullptr, nullptr, nullptr, r3d_shape_quant_act_fp8),
 ROW_DEV_NOTUNE("quant_act_i8g_bf16", "quant_act_i8g", "quant",
     "symmetric per-(row, group) int8: scale = amax / 127, 1 for an all-zero group, ties to even",
     "group 128; n a multiple of 4; a wave covers four columns a lane, so a lane's codes are one dword and a wave's are 128 contiguous bytes",
@@ -3559,6 +3811,245 @@ ROW_DEV_NOTUNE("mla_expand_rows_bf16", "mla_expand_rows", "attn",
     "latent_dim=512, rope_dim=64, heads<=64; the page's first rows",
     "bf16 rows, weights and output; fp32 arithmetic",
     R3D_PRIO_ONLY, cMlaExpandRows, r3d_rad_mla_expand_rows, nullptr, nullptr, nullptr, r3d_shape_mla_expand_rows),
+
+/* The Lightning Indexer and sparse MLA rows (worker H's ledger, from libr4d). dsa_score and
+ * dsa_token_score's FP8 dots are vectorised f32 here -- gfx11 has no fp8 matrix unit (the units'
+ * headers say why) -- and mla_attn_sparse's prefill fast path is libr4d's WMMA form, deferred
+ * with the fragment rewrite; the sparse wave kernel, libr4d's own fallback, serves every
+ * geometry. */
+ROW_DEV_NOTUNE("dsa_score_fp8", "dsa_score", "attn",
+    "32-head FP8 index scoring over paged keys, the dots vectorised f32 (no fp8 matrix unit on RDNA3)",
+    "n=128, heads=32; ragged sequences and pitched tensors",
+    "E4M3 codes, f32 scales and gates",
+    R3D_PRIO_ONLY, cDsaScore, r3d_rad_dsa_score, nullptr, nullptr, nullptr, r3d_shape_dsa_score),
+
+ROW_DEV_NOTUNE("dsa_index_store_fp8", "dsa_index_store", "attn",
+    "scatter indexer keys and scales",
+    "n=128, block_size>=1; paged U8 cache >=132B/slot",
+    "fp8_e4m3 k, f32 k_scale, i32 slot_mapping, u8 cache",
+    R3D_PRIO_ONLY, cDsaIndexStore, r3d_rad_dsa_index_store, nullptr, nullptr, nullptr, r3d_shape_dsa_index_store),
+
+ROW_DEV_NOTUNE("dsa_token_score_fp8", "dsa_token_score", "attn",
+    "weighted FP8 token indexer scoring, the dots vectorised f32 (no fp8 matrix unit on RDNA3)",
+    "heads in {16,32,48,64}, n=128; causal remote range before window",
+    "fp8_e4m3 q & paged u8 cache, f32/bf16 scales & gates, f32 score",
+    R3D_PRIO_ONLY, cDsaTokenScore, r3d_rad_dsa_token_score, nullptr, nullptr, nullptr, r3d_shape_dsa_token_score),
+
+ROW_DEV_NOTUNE("dsa_token_select_i32", "dsa_token_select", "attn",
+    "deterministic top-topk token selection",
+    "topk>=1, window>=0, block_size>=1; causal remote union window",
+    "f32 scores, i32 tables & positions, i32 slots & length",
+    R3D_PRIO_ONLY, cDsaTokenSelect, r3d_rad_dsa_token_select, nullptr, nullptr, nullptr, r3d_shape_dsa_token_select),
+
+ROW_DEV_NOTUNE("mla_attn_sparse_i8", "mla_attn_sparse", "attn",
+    "sparse causal absorbed MLA attention over int8 KV, the wave kernel at every geometry (libr4d's WMMA prefill fast path is deferred to RDNA3's fragment rewrite, r3d_ernie_dsa.hip)",
+    "heads 1..64, latent_dim=512, rope_dim in {0,64}, block_size 1..256, kv_dtype=i8",
+    "bf16 q & out, i8 kv + 2xf16 half scales, optional f32/bf16 sinks, fp32 online softmax",
+    R3D_PRIO_ONLY + 1, cMlaAttnSparseI8, r3d_rad_mla_attn_sparse, r3d_rad_mla_attn_sparse_scratch, nullptr, nullptr, r3d_shape_mla_attn_sparse),
+
+ROW_DEV_NOTUNE("mla_attn_sparse_bf16", "mla_attn_sparse", "attn",
+    "sparse causal absorbed MLA attention, the wave kernel at every geometry (libr4d's WMMA prefill fast path is deferred to RDNA3's fragment rewrite, r3d_ernie_dsa.hip)",
+    "heads 1..64, latent_dim=512, rope_dim in {0,64}, block_size 1..256",
+    "bf16 q, kv & out, optional f32/bf16 sinks, fp32 online softmax",
+    R3D_PRIO_ONLY, cMlaAttnSparse, r3d_rad_mla_attn_sparse, r3d_rad_mla_attn_sparse_scratch, nullptr, nullptr, r3d_shape_mla_attn_sparse),
+
+/* DeepSeek-V4.1's DSpark Markov walk (worker H's ledger, from libr4d): one step on a rank's
+ * vocabulary shard, the fma chain, the key and the atomicMax reduction libr4d's own, so the bits
+ * do not depend on the plugin. No libref oracle -- libr4d holds the kernel to a host reference
+ * walk (tests/r4d_emu/test_ds41walk); the row's coverage here is the row loop's tape and the
+ * shape description's geometries. */
+ROW_DEV_NOTUNE("dspark_walk_step_f32", "dspark_walk_step", "dflash",
+    "one step of the full-vocabulary DSpark Markov walk on a vocabulary shard: a thread a column, 128 a block, "
+    "every sequence in passes of eight (their predecessor rows in LDS), the shard's best key a sequence by a wave "
+    "max and one atomicMax a block; form 0 a thread reads its succ row in 16-byte pieces, form 1 the block's rows "
+    "come through LDS as whole 128-byte lines (the same fma chain a thread)",
+    "rank a multiple of 32 up to 512, vocab_off + N <= n_vocab, succ 16-byte aligned, keys [M, 4] / prev [M, 4 * world] "
+    "f32 planes of 16-byte key slots, keys zeroed before the step",
+    "f32 logits, bf16 pred / succ (widened exactly), f32 fma in rank order, u64 keys in 16-byte slots of f32 planes, i32 tokens",
+    R3D_PRIO_ONLY, cDs41Walk, r3d_rad_dspark_walk_step, nullptr, nullptr, nullptr, r3d_shape_dspark_walk_step),
+/* ---------------------------------- DeepSeek-V4.1's elem ops (r3d_ds41_elem.hip) --------------
+ * R3D_PRIO_ONLY throughout: nothing else in this plugin implements them. */
+{ "token_map_i32", "token_map", "embed",
+  "ids through an id table, -1 outside [0, n_vocab)", "any M; one thread an id",
+  "i32 ids, table and mapped", RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cDs41TokenMap), NOTUNE,
+  nullptr, nullptr, r3d_rad_token_map, nullptr, nullptr, nullptr, r3d_shape_token_map },
+{ "ds41_rope_rows_bf16", "ds41_rope_rows", "attn",
+  "rotary from a rope_table plane over columns [off, off+rot) of each head, in place",
+  "any M, heads and head_dim, gptj or neox, inverse 0/1; one thread a pair",
+  "bf16 x, f32 cos_sin, i32 positions", RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cDs41RopeRows),
+  NOTUNE, nullptr, nullptr, r3d_rad_ds41_rope_rows, nullptr, nullptr, nullptr, r3d_shape_rope_rows },
+{ "softmax_pool_bf16", "softmax_pool", "attn",
+  "channel-wise softmax pooling of ratio rows into one entry",
+  "any M and n, ratio 1..64; one thread a (entry, channel)", "f32 stage, bf16 out, i32 page",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cDs41SoftmaxPool), NOTUNE,
+  nullptr, nullptr, r3d_rad_softmax_pool, nullptr, nullptr, nullptr, r3d_shape_softmax_pool },
+{ "entry_store_bf16", "entry_store", "attn", "one entry a block into a paged cache",
+  "any M, n and block_size; one thread an element (format e4m3_*: a block of an entry, packed by "
+  "rad_kv_fp8.h, libref's bytes)", "bf16 x, bf16 or E4M3 cache, i32 page",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cDs41EntryStore), NOTUNE,
+  nullptr, nullptr, r3d_rad_entry_store, nullptr, nullptr, nullptr, r3d_shape_entry_store },
+{ "ds41_vit_rope2d_bf16", "ds41_vit_rope2d", "attn",
+  "DeepSeek-V4.1 tower shared-ladder 2-D rotary, q and k of a fused qkv",
+  "one workgroup a row; head_dim a multiple of 4",
+  "bf16 or f32 qkv in place; i32 coordinates", RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cDs41VitRope), NOTUNE, nullptr, nullptr, r3d_rad_ds41_vit_rope2d, nullptr, nullptr, nullptr,
+  r3d_shape_ds41_vit_rope2d },
+{ "ds41_pack3x3_bf16", "ds41_pack3x3", "vision",
+  "3x3 zero-padded pack of complete raster patch grids",
+  "one workgroup an output row; merge 2 or 3",
+  "bf16 or f32 x and y; i32 coordinates", RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cDs41Pack), NOTUNE, nullptr, nullptr, r3d_rad_ds41_pack3x3, nullptr, nullptr, nullptr,
+  r3d_shape_ds41_pack3x3 },
+{ "ds41_span_rows_bf16", "ds41_span_rows", "vision",
+  "learned span rows into the typed-row table",
+  "n <= 16384; one thread an element",
+  "bf16 weights and table", RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cDs41SpanRows), NOTUNE, nullptr, nullptr, r3d_rad_ds41_span_rows, nullptr, nullptr, nullptr,
+  r3d_shape_ds41_span_rows },
+{ "embed_lookup_planes_bf16", "embed_lookup_planes", "vocab",
+  "embedding gather from a table's affine planes, read in place (no layout hook)",
+  "any M, n_embd a multiple of group; one thread an element of a gathered row",
+  "i8 u8 i4 u4 codes; f32 f16 bf16 fp8_e4m3 e8m0 scale; optional i8 u8 f32 f16 bf16 fp8_e4m3 "
+  "table; i32 tokens; bf16 x",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cDs41EmbedPlanes), NOTUNE,
+  nullptr, nullptr, r3d_rad_embed_lookup_planes, nullptr, nullptr, nullptr,
+  r3d_shape_embed_lookup_planes },
+/* ---------------------------------- The mHC family (r3d_mhc.hip) -------------------------------
+ * R3D_PRIO_ONLY throughout. The two fused chains land as plain rows: r4d's `replaces` fuse hooks
+ * are an engine-side mechanism libr3d does not carry; the rows compute the same op as their chain
+ * of rows, byte for byte (r4d_fuse.cpp declares the identity; rad-kbench's fusion oracle runs it). */
+{ "mhc_mix_bf16", "mhc_mix", "norm",
+  "mHC RMS-scaled projection, gates and Sinkhorn mixing, pre gates out",
+  "any M and n, hc 2..8, iterations 1..256; 1024-column chunk partials in scratch, then a wave a "
+  "row (one wave a row walking the chunks without scratch, the same bits)",
+  "bf16 h, f32 fn, scale, base, pre, post and comb", RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cDs41MhcMix), NOTUNE, nullptr, nullptr, r3d_rad_mhc_mix, r3d_rad_mhc_mix_scratch, nullptr,
+  nullptr, r3d_shape_mhc_mix },
+{ "mhc_collapse_bf16", "mhc_collapse", "norm", "x = sum over streams of pre[j] h[j]",
+  "any M and n, hc 2..8; eight columns a thread on 16-byte rows", "bf16 h and x, f32 pre",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cDs41MhcCollapse), NOTUNE,
+  nullptr, nullptr, r3d_rad_mhc_collapse, nullptr, nullptr, nullptr, r3d_shape_mhc_collapse },
+{ "mhc_collapse_rmsnorm_bf16", "mhc_collapse_rmsnorm", "norm",
+  "x = sum over streams of pre[j] h[j], then y = rmsnorm(x), in one pass",
+  "any M and n, hc 2..8; rmsnorm_bf16's workgroup a row (r3dh_act_threads)",
+  "bf16 h, x and y, f32 pre, f32 or bf16 w", RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cDs41CollapseNorm), NOTUNE, nullptr, nullptr, r3d_rad_mhc_collapse_rmsnorm, nullptr,
+  nullptr, nullptr, r3d_shape_mhc_collapse_rmsnorm },
+{ "mhc_post_collapse_rmsnorm_bf16", "mhc_post_collapse_rmsnorm", "norm",
+  "out = post[k] x + sum_j comb[j,k] h[j], xc = sum_k pre[k] out[k], y = rmsnorm(xc), in one pass",
+  "M 1..65535, n 1..16384, hc 2..8; rmsnorm_bf16's workgroup a row (r3dh_act_threads)",
+  "bf16 x, h, out, xc and y, f32 post, comb and pre, f32 or bf16 w", RAD_DOMAIN_DEVICE,
+  R3D_PRIO_ONLY, ROW(cDs41PostCollapseNorm), NOTUNE, nullptr, nullptr,
+  r3d_rad_mhc_post_collapse_rmsnorm, nullptr, nullptr, nullptr,
+  r3d_shape_mhc_post_collapse_rmsnorm },
+/* ---------------------------------- DeepSeek-V4.1's sparse indexer (r3d_ds41_sparse.hip) -------
+ * R3D_PRIO_ONLY. The rows' r4d prose names the WMMA prefill form for index_score; r3d runs the
+ * scalar kernel at every height (libref's bits everywhere -- see r3d_ds41_sparse.hip). */
+{ "ds41_index_score_d128_bf16", "index_score", "attn",
+  "indexer score sum_h relu(q_h.k_j) w_h over a paged index cache, libref's roundings and order",
+  "dim 128, any heads, ratio 1..16, row_part; a thread an entry (1, 2, 4 or 8 waves an entry "
+  "group by grid size), -inf past (pos+1)/ratio without reading keys",
+  "bf16 q, w and cache, or an E4M3 cache (key_format e4m3_ue8m0_32: widened as read, the bf16 "
+  "cache's bits); i32 tables and positions; f32 score",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cDs41IndexScore), NOTUNE,
+  nullptr, nullptr, r3d_rad_ds41_index_score, nullptr, nullptr, nullptr,
+  r3d_shape_index_score },
+{ "ds41_index_candidates", "index_candidates", "select",
+  "two-level top-k level one: block maxima, newest block pinned, exact top topk_blocks by radix "
+  "select, ties to the lower block",
+  "any width and block; one 1024-thread block a row",
+  "f32 score, i32 positions and keep (a bit a block, a wave's ballot a word)",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cDs41IndexCand), NOTUNE,
+  nullptr, nullptr, r3d_rad_ds41_index_candidates, nullptr, nullptr, nullptr,
+  r3d_shape_index_candidates },
+{ "ds41_index_topk", "index_topk", "select",
+  "exact top-k passed positions by radix select, ties to the lower position, ascending, -1 fill",
+  "any width and topk; one 1024-thread block a row, or at <= 16 rows over >= 4 chunks of 8192 "
+  "positions (topk <= 2048) a chunk-parallel pass and a merge (scratch)",
+  "f32 score, i32 keep (a bit a block), positions and sel",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cDs41IndexTopk), NOTUNE,
+  nullptr, nullptr, r3d_rad_ds41_index_topk, r3d_rad_ds41_index_topk_scratch, nullptr, nullptr,
+  r3d_shape_index_topk },
+/* DeepSeek-V4.1's elem ops (libr4d/r4d_ds41_elem.hip, worker G-tail's ledger): Engram's gated
+ * write, the simplest body of the nine (batch D1; the harness lands with it). R3D_PRIO_ONLY, as
+ * libr4d ranks the family: nothing else in this plugin implements the op. The row is a tolerance
+ * contract, not a roundtrip: the kernel's reduction (a lane's strided partial, the wave butterfly,
+ * the eight waves in order) is a different f32 sum order than libref's serial one. The file-naming
+ * collision note (r3d_ds41_elem_g.hip vs port2/h-mla-ds41's r3d_ds41_elem.hip) is in the unit's
+ * header. */
+ROW_DEV_NOTUNE("stream_gate_add_bf16", "stream_gate_add", "norm",
+    "Engram's normalised-dot sigmoid gate, out = h + gate v per stream",
+    "any M and n, hc 1..16; one workgroup a (row, stream)",
+    "bf16 h, k, v and out (rows may be pitched column slices), f32 w and arithmetic",
+    R3D_PRIO_ONLY, cDs41StreamGate, r3d_rad_stream_gate_add, nullptr, nullptr, nullptr,
+    r3d_shape_stream_gate_add),
+
+/* DeepSeek-V4.1's elem ops, batch D2: the quantise-dequantise roundtrip, one row a format (r4d
+ * verbatim). BITWISE contract: the kernel's x bytes must equal libref's ref_quant_roundtrip byte
+ * for byte (the harness checks exactly that; a mismatch means the row is not landed, never a
+ * tolerance relaxation). No `replaces` field on these rows (only the fused roundtrip rows carry
+ * one), so the fuse question does not touch them. */
+ROW_DEV_NOTUNE("quant_roundtrip_fp8_bf16", "quant_roundtrip", "quant",
+    "block-scaled E4M3 quantise-dequantise in place, ue8m0 or f32 scale",
+    "any M, n a multiple of block; a lane group a block up to 32 (powers of two), else a thread",
+    "bf16 x, f32 arithmetic",
+    R3D_PRIO_ONLY, cDs41QuantFp8, r3d_rad_quant_roundtrip, nullptr, nullptr, nullptr,
+    r3d_shape_quant_roundtrip),
+
+ROW_DEV_NOTUNE("quant_roundtrip_fp4_bf16", "quant_roundtrip", "quant",
+    "block-scaled e2m1 quantise-dequantise in place, ue8m0 or e4m3 scale",
+    "any M, n a multiple of block; a lane group a block up to 32 (powers of two), else a thread",
+    "bf16 x, f32 arithmetic",
+    R3D_PRIO_ONLY, cDs41QuantFp4, r3d_rad_quant_roundtrip, nullptr, nullptr, nullptr,
+    r3d_shape_quant_roundtrip),
+
+/* DeepSeek-V4.1's fused chains, batch D2b: rope_rows then the quant roundtrip, in place (r4d
+ * verbatim). BITWISE contract: the kernel's x bytes must equal the oracle chain byte for byte.
+ * THE REPLACES FIELD IS NULL HERE, DISCLOSED: r4d's rows carry r4d_fuse_rope_rows_roundtrip
+ * (kernelcommon/rad_gpu_fuse.h), but the DeepSeek chain hooks are gated `#if RAD_FUSE_IS_R4D`
+ * (:981) -- libr3d never instantiates them, and flipping that shared flag (or editing kernelcommon,
+ * which serves four plugins) is outside this batch's scope. The row functions fully without the
+ * fuse hint; the engine's rope-chain fusion stays an r4d-only capability until a follow-up ports
+ * libr3d's fuse surface (the batch-11 gate-quant fuse on the other branch is that precedent). */
+ROW_DEV_NOTUNE("rope_rows_roundtrip_fp8_bf16", "rope_rows_roundtrip", "attn",
+    "rope_rows then an E4M3 quant_roundtrip, in place, in one pass",
+    "any M; a thread a column, the gptj partner by a lane shuffle (head_dim and off even, block a "
+    "power of two <= 32); else rope_rows and quant_roundtrip as two launches",
+    "bf16 x, f32 cos_sin, i32 positions",
+    R3D_PRIO_ONLY, cDs41RopeRtFp8, r3d_rad_rope_rows_roundtrip, nullptr, nullptr, nullptr,
+    r3d_shape_rope_rows_roundtrip),
+
+ROW_DEV_NOTUNE("rope_rows_roundtrip_fp4_bf16", "rope_rows_roundtrip", "attn",
+    "rope_rows then an e2m1 quant_roundtrip, in place, in one pass",
+    "any M; a thread a column, the gptj partner by a lane shuffle (head_dim and off even, block a "
+    "power of two <= 32); else rope_rows and quant_roundtrip as two launches",
+    "bf16 x, f32 cos_sin, i32 positions",
+    R3D_PRIO_ONLY, cDs41RopeRtFp4, r3d_rad_rope_rows_roundtrip, nullptr, nullptr, nullptr,
+    r3d_shape_rope_rows_roundtrip),
+
+/* DeepSeek-V4.1's router rows, batch D3 (r4d verbatim). NO replaces field on these rows (verified
+ * in r4d_ds41_elem.inc -- the fuse question does not touch them). The contract is the port itself:
+ * the kernel's ids and weights bytes must equal the documented arithmetic bitwise -- checked in
+ * check_router_scored_topk_numerics against a host transcription of the kernel's own arithmetic
+ * (rad_host's exp/log1p definitions ARE the kernel's ds_exp/ds_log1p contract), with libref as a
+ * bitwise cross-check where it is bitwise-compatible (sigmoid, softmax) and a disclosed tight
+ * band for sqrtsoftplus, whose libref leg runs glibc's float routines (ref_glm.cpp:40) -- the
+ * cross-release instability abi/rad_host_common.h:22-24 documents. The row is not landed on that
+ * weaker leg. */
+ROW_DEV_NOTUNE("router_scored_topk_f32", "router_scored_topk", "moe",
+    "correction-bias routing over sigmoid, sqrt(softplus) or softmax scores",
+    "single group, experts <= 512, top_k <= 32; one wave a row",
+    "f32 logits, bias and weights; i32 ids",
+    R3D_PRIO_ONLY, cDs41RouterScored, r3d_rad_router_scored_topk, nullptr, nullptr, nullptr,
+    r3d_shape_router_scored_topk),
+
+ROW_DEV_NOTUNE("router_scored_topk_vl_f32", "router_scored_topk_vl", "moe",
+    "correction-bias routing with a second bias for image-span rows",
+    "single group, experts <= 512, top_k <= 32; one wave a row",
+    "f32 logits, bias and bias_vl and weights; i32 mask and ids",
+    R3D_PRIO_ONLY, cDs41RouterScoredVL, r3d_rad_router_scored_topk_vl, nullptr, nullptr, nullptr,
+    r3d_shape_router_scored_topk_vl),
+
 };
 #undef ROW_DEV_NOTUNE
 #undef ROW_DEV
